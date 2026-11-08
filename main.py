@@ -82,7 +82,30 @@ def stage_hybrid(args):
         log(f"{name:14s} " + " | ".join(f"R@{k} {100 * recall(top, gold, k):.2f}" for k in (1, 10, 50, 100)))
 
 
-STAGES = {"data": stage_data, "bm25": stage_bm25, "mlm": stage_mlm, "dense": stage_dense, "hybrid": stage_hybrid}
+def stage_ce(args):
+    """Cross-encoder (trained from the MLM checkpoint on hard negatives of the bi-encoder) -> <work>/ckpt_ce, then the full
+    first stage + rerank + fusion pipeline on val."""
+    from src.dense import DenseRetriever, HybridRetriever
+    from src.rerank import CEScorer, fuse, mine_negatives, reorder, train_ce
+    d, work = load_data(), Path(args.work)
+    dense = DenseRetriever(work / "ckpt_dense", d["docs"])
+    ckpt = work / "ckpt_ce"
+    if not (ckpt / "head.pt").exists():
+        negs = mine_negatives(dense, d, args.ce_pool)
+        train_ce(d, work / "ckpt_mlm", ckpt, negs, epochs=args.ce_epochs, lr=args.ce_lr, queries_per_step=args.ce_queries,
+                 group=args.ce_group, grad_ckpt=not args.no_grad_ckpt)
+    val = d["val"]
+    rev_lists, gold = [d["tr_rev"][i] for i in val], d["tr_gold"][val]
+    cands, hybrid_scores = HybridRetriever(dense, BM25(d["docs"]), w=args.w).search(rev_lists, args.K)
+    ce_scores = CEScorer(ckpt, d["docs"]).score(cands, rev_lists)
+    for name, top in (("hybrid (first stage)", cands),
+                      ("CE only", reorder(cands, ce_scores)),
+                      (f"fusion lam={args.lam}", reorder(cands, fuse(ce_scores, hybrid_scores, args.lam)))):
+        log(f"{name:22s} " + " | ".join(f"R@{k} {100 * recall(top, gold, k):.2f}" for k in (1, 10)))
+    log(f"candidate ceiling: R@{args.K} {100 * recall(cands, gold, args.K):.2f}  (no reranking can exceed it)")
+
+
+STAGES = {"data": stage_data, "bm25": stage_bm25, "mlm": stage_mlm, "dense": stage_dense, "hybrid": stage_hybrid, "ce": stage_ce}
 
 
 def main():
@@ -99,6 +122,13 @@ def main():
     p.add_argument("--dense_batch", type=int, default=32)
     p.add_argument("--temp", type=float, default=0.05, help="InfoNCE temperature")
     p.add_argument("--w", type=float, default=0.85, help="hybrid: weight of the dense score (BM25 gets 1 - w)")
+    p.add_argument("--ce_epochs", type=int, default=2)
+    p.add_argument("--ce_lr", type=float, default=2e-5)
+    p.add_argument("--ce_queries", type=int, default=8, help="CE: queries per training step")
+    p.add_argument("--ce_group", type=int, default=4, help="CE: items per query in the listwise loss (1 gold + group-1 negatives)")
+    p.add_argument("--ce_pool", type=int, default=30, help="CE: negatives are drawn from the bi-encoder's top-<pool> (gold removed)")
+    p.add_argument("--K", type=int, default=50, help="candidates passed to the cross-encoder")
+    p.add_argument("--lam", type=float, default=0.5, help="fusion: weight of the cross-encoder score (first stage gets 1 - lam)")
     args = p.parse_args()
     seed_everything()
     STAGES[args.stage](args)
