@@ -68,3 +68,16 @@ def load_data():
         fit=np.sort(perm[: len(train) - N_VAL]),
         val=np.sort(perm[len(train) - N_VAL:]),
     )
+
+
+# ------------------------------------------------------------------ ranking helpers
+def topk_indices(scores, k):
+    """Indices of the k largest scores per row, best first."""
+    idx = np.argpartition(-scores, k, axis=1)[:, :k]
+    order = np.argsort(-np.take_along_axis(scores, idx, 1), axis=1, kind="stable")
+    return np.take_along_axis(idx, order, 1)
+
+
+def recall(top, gold, k):
+    """Fraction of queries whose gold item is within the first k of `top`."""
+    return float((top[:, :k] == gold[:, None]).any(axis=1).mean())

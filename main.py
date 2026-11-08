@@ -9,7 +9,8 @@ import random
 
 import numpy as np
 
-from src.common import SEED, load_data, log
+from src.bm25 import BM25, query_text
+from src.common import SEED, load_data, log, recall
 
 
 def seed_everything(seed=SEED):
@@ -31,7 +32,17 @@ def stage_data(args):
     log("example item  :", d["docs"][d["tr_gold"][0]][:200])
 
 
-STAGES = {"data": stage_data}
+def stage_bm25(args):
+    """BM25 alone on the validation queries (full 50k pool)."""
+    d = load_data()
+    bm25 = BM25(d["docs"])
+    val = d["val"]
+    top = bm25.search([query_text(d["tr_rev"][i]) for i in val], 100)
+    gold = d["tr_gold"][val]
+    log("BM25 val " + " | ".join(f"R@{k} {100 * recall(top, gold, k):.2f}" for k in (1, 10, 50, 100)))
+
+
+STAGES = {"data": stage_data, "bm25": stage_bm25}
 
 
 def main():
