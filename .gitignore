@@ -1,6 +1,6 @@
 .venv/
 dataset/
-outputs/
+outputs*/
 __pycache__/
 *.pyc
 test/
