@@ -47,21 +47,38 @@ def stage_mlm(args):
     """Domain-adaptive MLM -> <work>/ckpt_mlm."""
     from src.dense import train_mlm      # imported here so the CPU-only stages above do not need torch
     train_mlm(load_data(), Path(args.work) / "ckpt_mlm", epochs=args.mlm_epochs, lr=args.mlm_lr, batch=args.mlm_batch,
-              max_steps=args.max_steps, grad_ckpt=not args.no_grad_ckpt)
+              grad_ckpt=not args.no_grad_ckpt)
 
 
-STAGES = {"data": stage_data, "bm25": stage_bm25, "mlm": stage_mlm}
+def stage_dense(args):
+    """Bi-encoder training (from the MLM checkpoint) -> <work>/ckpt_dense, then dense-only retrieval on val."""
+    from src.dense import DenseRetriever, train_dense
+    d, work = load_data(), Path(args.work)
+    ckpt = work / "ckpt_dense"
+    train_dense(d, str(args.init or work / "ckpt_mlm"), ckpt, epochs=args.dense_epochs, lr=args.dense_lr, batch=args.dense_batch,
+                temp=args.temp, grad_ckpt=not args.no_grad_ckpt)
+    val = d["val"]
+    top = DenseRetriever(ckpt, d["docs"]).search([d["tr_rev"][i] for i in val], 100)
+    gold = d["tr_gold"][val]
+    log("dense val " + " | ".join(f"R@{k} {100 * recall(top, gold, k):.2f}" for k in (1, 10, 50, 100)))
+
+
+STAGES = {"data": stage_data, "bm25": stage_bm25, "mlm": stage_mlm, "dense": stage_dense}
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("stage", choices=STAGES)
     p.add_argument("--work", default=str(WORK_DIR), help="checkpoints are written here")
-    p.add_argument("--max_steps", type=int, default=0, help="debug: stop each epoch after this many steps (0 = full)")
     p.add_argument("--no_grad_ckpt", action="store_true", help="faster but needs more GPU memory")
     p.add_argument("--mlm_epochs", type=int, default=2)
     p.add_argument("--mlm_lr", type=float, default=5e-5)
     p.add_argument("--mlm_batch", type=int, default=32)
+    p.add_argument("--init", default="", help="dense: checkpoint to start from (default <work>/ckpt_mlm)")
+    p.add_argument("--dense_epochs", type=int, default=2)
+    p.add_argument("--dense_lr", type=float, default=2e-5)
+    p.add_argument("--dense_batch", type=int, default=32)
+    p.add_argument("--temp", type=float, default=0.05, help="InfoNCE temperature")
     args = p.parse_args()
     seed_everything()
     STAGES[args.stage](args)

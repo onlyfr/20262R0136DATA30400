@@ -1,12 +1,15 @@
 """BERT side of the pipeline: shared text packing and the domain-adaptive MLM."""
+import hashlib
+import json
 import time
 from pathlib import Path
 
 import numpy as np
 import torch
-from transformers import AutoModelForMaskedLM, AutoTokenizer, get_linear_schedule_with_warmup
+import torch.nn.functional as F
+from transformers import AutoModel, AutoModelForMaskedLM, AutoTokenizer, get_linear_schedule_with_warmup
 
-from src.common import SEED, log
+from src.common import SEED, log, topk_indices
 
 BASE = "bert-base-uncased"
 QUERY_LEN = 512        # token budget of the 5 concatenated reviews
@@ -19,6 +22,15 @@ def get_device():
 
 def autocast(device):
     return torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=device.type == "cuda")
+
+
+# ------------------------------------------------------------------ helpers
+def md5_file(path):
+    h = hashlib.md5()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(8 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
 
 
 # ------------------------------------------------------------------ text packing
@@ -64,7 +76,7 @@ def mask_tokens(ids, mask, special_ids, vocab_size, mask_id, rng, prob=0.15):
     return ids, labels
 
 
-def train_mlm(d, out, epochs=2, lr=5e-5, batch=32, max_steps=0, grad_ckpt=True):
+def train_mlm(d, out, epochs=2, lr=5e-5, batch=32, grad_ckpt=True):
     """Continue BERT's masked-LM pre-training on the provided text only (no labels, no external data).
     Corpus: reviews of the fit queries and of the test queries, each as one 5-review concatenation (review order shuffled
     every time), plus all 50k item texts.  Validation reviews are never used.  Saves the encoder to `out`."""
@@ -90,7 +102,7 @@ def train_mlm(d, out, epochs=2, lr=5e-5, batch=32, max_steps=0, grad_ckpt=True):
         i = [("d", b) for b in np.array_split(rng.permutation(len(docs)), len(docs) // (2 * batch))]
         plan = q + i
         plan = [plan[k] for k in rng.permutation(len(plan))]
-        return plan[:max_steps] if max_steps else plan
+        return plan
 
     plans = [epoch_plan() for _ in range(epochs)]
     total = sum(len(p) for p in plans)
@@ -125,3 +137,115 @@ def train_mlm(d, out, epochs=2, lr=5e-5, batch=32, max_steps=0, grad_ckpt=True):
     model.base_model.save_pretrained(out)          # encoder only; the MLM head is not needed afterwards
     tok.save_pretrained(out)
     log(f"saved MLM-adapted encoder: {out}")
+
+
+# ------------------------------------------------------------------ bi-encoder
+def embed(model, ids, mask):
+    """Mean-pooled last hidden layer, L2-normalised.  ids / mask: tensors on the model's device."""
+    with autocast(ids.device):
+        h = model(input_ids=ids, attention_mask=mask).last_hidden_state
+    m = mask.unsqueeze(-1).float()
+    return F.normalize((h.float() * m).sum(1) / m.sum(1).clamp(min=1e-9), dim=-1)
+
+
+def embed_queries(model, tok, rev_lists, device):
+    ids, mask = concat_reviews(tok, rev_lists)
+    return embed(model, torch.as_tensor(ids, device=device), torch.as_tensor(mask, device=device))
+
+
+def embed_docs(model, tok, texts, device):
+    ids, mask = encode_docs(tok, texts)
+    return embed(model, torch.as_tensor(ids, device=device), torch.as_tensor(mask, device=device))
+
+
+def train_dense(d, init, out, epochs=2, lr=2e-5, batch=32, temp=0.05, grad_ckpt=True):
+    """Bi-encoder: query = the 5 concatenated reviews, doc = the gold item's text, one shared BERT (started from `init`).
+    InfoNCE with in-batch negatives: every other item in the batch is a negative for a query.  The fit queries are cut into
+    random batches.  All gold item ids are distinct, so no item appears twice in a batch; near-identical products listed
+    under different ids can still act as (unavoidable) false negatives."""
+    out = Path(out)
+    if (out / "model.safetensors").exists():
+        log(f"{out} already exists, skipping training (delete it to retrain)")
+        return
+    device = get_device()
+    tok = AutoTokenizer.from_pretrained(init)
+    model = AutoModel.from_pretrained(init).to(device)
+    if grad_ckpt:
+        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    rng = np.random.RandomState(SEED)
+
+    def epoch_batches():
+        perm = rng.permutation(d["fit"])
+        batches = [perm[s: s + batch] for s in range(0, len(perm) - batch + 1, batch)]      # drop the incomplete last batch
+        return batches
+
+    plans = [epoch_batches() for _ in range(epochs)]
+    total = sum(len(p) for p in plans)
+    opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.01)
+    sched = get_linear_schedule_with_warmup(opt, int(0.1 * total), total)
+    log(f"dense: {total} steps ({len(plans[0])}/epoch) x batch {batch}, lr {lr}, temperature {temp} | device {device}")
+
+    t0 = time.time()
+    for epoch, plan in enumerate(plans):
+        model.train()
+        running, n = 0.0, 0
+        for step, idx in enumerate(plan):
+            q = embed_queries(model, tok, [d["tr_rev"][i] for i in idx], device)
+            v = embed_docs(model, tok, [d["docs"][j] for j in d["tr_gold"][idx]], device)
+            loss = F.cross_entropy(q @ v.T / temp, torch.arange(len(idx), device=device))      # query i should pick item i
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            opt.step()
+            sched.step()
+            running += loss.item()
+            n += 1
+            if (step + 1) % 50 == 0 or step + 1 == len(plan):
+                log(f"  epoch {epoch + 1}/{epochs} step {step + 1}/{len(plan)} loss {running / n:.4f} ({time.time() - t0:.0f}s)")
+                running, n = 0.0, 0
+
+    out.mkdir(parents=True, exist_ok=True)
+    model.save_pretrained(out)
+    tok.save_pretrained(out)
+    log(f"saved bi-encoder: {out} ({time.time() - t0:.0f}s)")
+
+
+class DenseRetriever:
+    """A trained bi-encoder with the 50k item vectors precomputed.  The vectors are cached in the checkpoint folder under a name
+    that contains a fingerprint of the weights, the item texts (and their order) and the token limit, so a changed model or
+    changed data can never pick up an old cache."""
+
+    def __init__(self, ckpt, docs, batch=256):
+        self.device = get_device()
+        self.tok = AutoTokenizer.from_pretrained(str(ckpt))
+        self.model = AutoModel.from_pretrained(str(ckpt)).to(self.device).eval()
+        h = hashlib.md5(md5_file(Path(ckpt) / "model.safetensors").encode())
+        h.update(str(DOC_LEN).encode())
+        for t in docs:
+            h.update(t.encode("utf-8"))
+            h.update(b"\0")
+        cache = Path(ckpt) / f"doc_emb_{h.hexdigest()[:12]}.npy"
+        if cache.exists():
+            self.doc_emb = np.load(cache)
+        else:
+            self.doc_emb = self._encode(docs, embed_docs, batch)
+            np.save(cache, self.doc_emb)
+
+    @torch.no_grad()
+    def _encode(self, items, embed_fn, batch):
+        order = np.argsort([-len(x if isinstance(x, str) else " ".join(x)) for x in items], kind="stable")       # long first: less padding
+        out = np.zeros((len(items), self.model.config.hidden_size), dtype=np.float32)
+        for s in range(0, len(items), batch):
+            idx = order[s: s + batch]
+            out[idx] = embed_fn(self.model, self.tok, [items[i] for i in idx], self.device).cpu().numpy()
+        return out
+
+    def query_vectors(self, rev_lists, batch=64):
+        return self._encode(rev_lists, embed_queries, batch)
+
+    def scores(self, rev_lists):
+        """Cosine similarities, shape (len(rev_lists), n_items)."""
+        return self.query_vectors(rev_lists) @ self.doc_emb.T
+
+    def search(self, rev_lists, k, chunk=500):
+        return np.vstack([topk_indices(self.scores(rev_lists[s: s + chunk]), k) for s in range(0, len(rev_lists), chunk)])
