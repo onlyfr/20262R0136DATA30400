@@ -9,7 +9,8 @@ import torch
 import torch.nn.functional as F
 from transformers import AutoModel, AutoModelForMaskedLM, AutoTokenizer, get_linear_schedule_with_warmup
 
-from src.common import SEED, log, topk_indices
+from src.bm25 import BM25, query_text
+from src.common import SEED, log, topk_indices, zrow
 
 BASE = "bert-base-uncased"
 QUERY_LEN = 512        # token budget of the 5 concatenated reviews
@@ -249,3 +250,31 @@ class DenseRetriever:
 
     def search(self, rev_lists, k, chunk=500):
         return np.vstack([topk_indices(self.scores(rev_lists[s: s + chunk]), k) for s in range(0, len(rev_lists), chunk)])
+
+
+# ------------------------------------------------------------------ hybrid first stage
+class HybridRetriever:
+    """First stage: dense cosine and BM25 are each z-scored per query over the whole 50k pool, then mixed:
+        score = w * z(dense) + (1 - w) * z(BM25)
+    z-scoring puts the two very differently scaled scores on one scale before they are added."""
+
+    def __init__(self, dense, bm25, w=0.85):
+        self.dense, self.bm25, self.w = dense, bm25, w
+
+    def parts(self, rev_lists):
+        """Raw dense and BM25 score matrices (len(rev_lists), n_items)."""
+        return self.dense.scores(rev_lists), self.bm25.scores([query_text(r) for r in rev_lists])
+
+    @staticmethod
+    def mix(dense_scores, bm25_scores, w):
+        return w * zrow(dense_scores) + (1 - w) * zrow(bm25_scores)
+
+    def search(self, rev_lists, k, chunk=500):
+        """Top-k candidates per query by the mixed score: (item indices, their mixed scores), both (len(rev_lists), k), best first."""
+        cands, scores = [], []
+        for s in range(0, len(rev_lists), chunk):
+            mixed = self.mix(*self.parts(rev_lists[s: s + chunk]), self.w)
+            top = topk_indices(mixed, k)
+            cands.append(top)
+            scores.append(np.take_along_axis(mixed, top, 1))
+        return np.vstack(cands), np.vstack(scores)

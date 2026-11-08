@@ -72,6 +72,11 @@ def load_data():
 
 
 # ------------------------------------------------------------------ ranking helpers
+def zrow(x):
+    """z-score every row (one query's scores over all candidates)."""
+    return (x - x.mean(1, keepdims=True)) / (x.std(1, keepdims=True) + 1e-9)
+
+
 def topk_indices(scores, k):
     """Indices of the k largest scores per row, best first."""
     idx = np.argpartition(-scores, k, axis=1)[:, :k]

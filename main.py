@@ -11,7 +11,7 @@ from pathlib import Path
 import numpy as np
 
 from src.bm25 import BM25, query_text
-from src.common import SEED, WORK_DIR, load_data, log, recall
+from src.common import SEED, WORK_DIR, load_data, log, recall, topk_indices
 
 
 def seed_everything(seed=SEED):
@@ -63,7 +63,26 @@ def stage_dense(args):
     log("dense val " + " | ".join(f"R@{k} {100 * recall(top, gold, k):.2f}" for k in (1, 10, 50, 100)))
 
 
-STAGES = {"data": stage_data, "bm25": stage_bm25, "mlm": stage_mlm, "dense": stage_dense}
+def stage_hybrid(args):
+    """First stage on val: BM25 only, dense only and dense+BM25 mixes (z-scored); candidate recall at several depths."""
+    from src.dense import DenseRetriever, HybridRetriever
+    d = load_data()
+    hybrid = HybridRetriever(DenseRetriever(Path(args.work) / "ckpt_dense", d["docs"]), BM25(d["docs"]), w=args.w)
+    val = d["val"]
+    rev_lists, gold = [d["tr_rev"][i] for i in val], d["tr_gold"][val]
+    weights = sorted({0.0, 0.5, 0.7, args.w, 1.0})
+    tops = {w: [] for w in weights}
+    for s in range(0, len(rev_lists), 500):                    # score matrices once per chunk, every mix reuses them
+        dense_s, bm25_s = hybrid.parts(rev_lists[s: s + 500])
+        for w in weights:
+            tops[w].append(topk_indices(hybrid.mix(dense_s, bm25_s, w), 100))
+    for w in weights:
+        top = np.vstack(tops[w])
+        name = "BM25 only" if w == 0 else "dense only" if w == 1 else f"w={w}" + (" (default)" if w == args.w else "")
+        log(f"{name:14s} " + " | ".join(f"R@{k} {100 * recall(top, gold, k):.2f}" for k in (1, 10, 50, 100)))
+
+
+STAGES = {"data": stage_data, "bm25": stage_bm25, "mlm": stage_mlm, "dense": stage_dense, "hybrid": stage_hybrid}
 
 
 def main():
@@ -79,6 +98,7 @@ def main():
     p.add_argument("--dense_lr", type=float, default=2e-5)
     p.add_argument("--dense_batch", type=int, default=32)
     p.add_argument("--temp", type=float, default=0.05, help="InfoNCE temperature")
+    p.add_argument("--w", type=float, default=0.85, help="hybrid: weight of the dense score (BM25 gets 1 - w)")
     args = p.parse_args()
     seed_everything()
     STAGES[args.stage](args)
