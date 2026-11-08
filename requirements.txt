@@ -1,0 +1,11 @@
+# Python 3.13.9, CUDA 12.8
+# Install it first, then the rest:
+#   pip install torch==2.11.0 --index-url https://download.pytorch.org/whl/cu128
+#   pip install -r requirements.txt
+numpy==2.5.4
+scipy==1.18.1
+scikit-learn==1.9.1
+transformers==5.22.0
+tokenizers==0.23.3
+huggingface_hub==2.4.0
+safetensors==0.8.0

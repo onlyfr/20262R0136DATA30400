@@ -1,4 +1,6 @@
-﻿dataset/
+.venv/
+dataset/
 outputs/
 __pycache__/
 *.pyc
+test/
