@@ -10,7 +10,7 @@ from pathlib import Path
 
 import numpy as np
 
-from src.bm25 import BM25, query_text
+from src.bm25 import BM25, PRESETS, query_text
 from src.common import SEED, WORK_DIR, load_data, log, recall, save_runs, topk_indices, write_submission
 
 
@@ -36,7 +36,7 @@ def stage_data(args):
 def stage_bm25(args):
     """BM25 alone on the validation queries (full 50k pool)."""
     d = load_data()
-    bm25 = BM25(d["docs"])
+    bm25 = BM25(d["docs"], **PRESETS[args.bm25])
     val = d["val"]
     top = bm25.search([query_text(d["tr_rev"][i]) for i in val], 100)
     gold = d["tr_gold"][val]
@@ -44,28 +44,34 @@ def stage_bm25(args):
 
 
 def stage_mlm(args):
-    """Domain-adaptive MLM -> <work>/ckpt_mlm."""
+    """Domain-adaptive MLM -> <models>/ckpt_mlm."""
     from src.dense import train_mlm      # imported here so the CPU-only stages above do not need torch
-    train_mlm(load_data(), Path(args.work) / "ckpt_mlm", epochs=args.mlm_epochs, lr=args.mlm_lr, batch=args.mlm_batch,
+    train_mlm(load_data(), models_dir(args) / "ckpt_mlm", epochs=args.mlm_epochs, lr=args.mlm_lr, batch=args.mlm_batch,
               grad_ckpt=not args.no_grad_ckpt)
 
 
-def mlm_checkpoint(args, work):
-    """Starting point of the bi-encoder / cross-encoder: --init, else <work>/ckpt_mlm.  Stops early with a clear message."""
-    path = Path(args.init) if args.init else Path(work) / "ckpt_mlm"
+def models_dir(args):
+    """Folder holding ckpt_mlm / ckpt_dense / ckpt_ce: --models, else --work.  Results (val_runs.npz, test scores,
+    submission.csv) always go to --work, so one set of trained models can be evaluated under several settings."""
+    return Path(args.models or args.work)
+
+
+def mlm_checkpoint(args):
+    """Starting point of the bi-encoder / cross-encoder: --init, else <models>/ckpt_mlm.  Stops early with a clear message."""
+    path = Path(args.init) if args.init else models_dir(args) / "ckpt_mlm"
     if not (path / "config.json").exists():
         raise SystemExit(f"MLM checkpoint not found: {path}\n"
-                         f"Run `python main.py mlm --work {work}` first, or point to an existing one with --init <dir> "
+                         f"Run `python main.py mlm --work {models_dir(args)}` first, or point to an existing one with --init <dir> "
                          f"(e.g. --init outputs/ckpt_mlm).")
     return str(path)
 
 
 def stage_dense(args):
-    """Bi-encoder training (from the MLM checkpoint) -> <work>/ckpt_dense, then dense-only retrieval on val."""
+    """Bi-encoder training (from the MLM checkpoint) -> <models>/ckpt_dense, then dense-only retrieval on val."""
     from src.dense import DenseRetriever, train_dense
-    d, work = load_data(), Path(args.work)
-    ckpt = work / "ckpt_dense"
-    init = mlm_checkpoint(args, work) if not (ckpt / "model.safetensors").exists() else ""      # only needed for training
+    d = load_data()
+    ckpt = models_dir(args) / "ckpt_dense"
+    init = mlm_checkpoint(args) if not (ckpt / "model.safetensors").exists() else ""      # only needed for training
     train_dense(d, init, ckpt, epochs=args.dense_epochs, lr=args.dense_lr, batch=args.dense_batch, temp=args.temp,
                 grad_ckpt=not args.no_grad_ckpt)
     val = d["val"]
@@ -79,7 +85,7 @@ def stage_hybrid(args):
     """First stage on val: BM25 only, dense only and dense+BM25 mixes (z-scored); candidate recall at several depths."""
     from src.dense import DenseRetriever, HybridRetriever
     d = load_data()
-    hybrid = HybridRetriever(DenseRetriever(Path(args.work) / "ckpt_dense", d["docs"]), BM25(d["docs"]), w=args.w)
+    hybrid = HybridRetriever(DenseRetriever(models_dir(args) / "ckpt_dense", d["docs"]), BM25(d["docs"], **PRESETS[args.bm25]), w=args.w)
     val = d["val"]
     rev_lists, gold = [d["tr_rev"][i] for i in val], d["tr_gold"][val]
     weights = sorted({0.0, 0.5, 0.7, args.w, 1.0})
@@ -96,21 +102,21 @@ def stage_hybrid(args):
 
 
 def stage_ce(args):
-    """Cross-encoder (trained from the MLM checkpoint on hard negatives of the bi-encoder) -> <work>/ckpt_ce, then the full
+    """Cross-encoder (trained from the MLM checkpoint on hard negatives of the bi-encoder) -> <models>/ckpt_ce, then the full
     first stage + rerank + fusion pipeline on val."""
     from src.dense import DenseRetriever, HybridRetriever
     from src.rerank import CEScorer, fuse, mine_negatives, reorder, train_ce
     d, work = load_data(), Path(args.work)
-    dense = DenseRetriever(work / "ckpt_dense", d["docs"])
-    ckpt = work / "ckpt_ce"
+    dense = DenseRetriever(models_dir(args) / "ckpt_dense", d["docs"])
+    ckpt = models_dir(args) / "ckpt_ce"
     if not (ckpt / "head.pt").exists():
-        init = mlm_checkpoint(args, work)                      # check before the slow negative mining
+        init = mlm_checkpoint(args)                      # check before the slow negative mining
         negs = mine_negatives(dense, d, args.ce_pool)
         train_ce(d, init, ckpt, negs, epochs=args.ce_epochs, lr=args.ce_lr, queries_per_step=args.ce_queries,
                  group=args.ce_group, grad_ckpt=not args.no_grad_ckpt)
     val = d["val"]
     rev_lists, gold = [d["tr_rev"][i] for i in val], d["tr_gold"][val]
-    cands, hybrid_scores = HybridRetriever(dense, BM25(d["docs"]), w=args.w).search(rev_lists, args.K)
+    cands, hybrid_scores = HybridRetriever(dense, BM25(d["docs"], **PRESETS[args.bm25]), w=args.w).search(rev_lists, args.K)
     ce_scores = CEScorer(ckpt, d["docs"]).score(cands, rev_lists)
     save_runs(work, val_qid=np.array(d["tr_qid"])[val], val_gold=gold, cands=cands, hybrid_scores=hybrid_scores, ce_scores=ce_scores)
     for name, top in (("hybrid (first stage)", cands),
@@ -120,14 +126,13 @@ def stage_ce(args):
     log(f"candidate ceiling: R@{args.K} {100 * recall(cands, gold, args.K):.2f}  (no reranking can exceed it)")
 
 
-def cached_ce_scores(work, docs, cands, rev_lists):
+def cached_ce_scores(work, ckpt, docs, cands, rev_lists):
     """Test-set cross-encoder scores (the slow part), cached in <work>/ce_scores_test.npz.
     Reused only if the checkpoint files, the test reviews, and the candidate ids *and their order* are all identical."""
     import hashlib
     import json
     from src.dense import md5_file
     from src.rerank import CEScorer
-    ckpt = work / "ckpt_ce"
     key = hashlib.md5(json.dumps([md5_file(ckpt / "model.safetensors"), md5_file(ckpt / "head.pt"),
                                   hashlib.md5(json.dumps(rev_lists).encode()).hexdigest()]).encode()).hexdigest()
     path = work / "ce_scores_test.npz"
@@ -137,6 +142,7 @@ def cached_ce_scores(work, docs, cands, rev_lists):
             log(f"loaded cross-encoder scores from {path}")
             return z["scores"]
     scores = CEScorer(ckpt, docs).score(cands, rev_lists)
+    path.parent.mkdir(parents=True, exist_ok=True)
     np.savez(path, key=key, cands=cands, scores=scores)
     return scores
 
@@ -147,10 +153,10 @@ def stage_predict(args):
     from src.rerank import fuse, reorder
     d, work = load_data(), Path(args.work)
     rev_lists = d["te_rev"]
-    hybrid = HybridRetriever(DenseRetriever(work / "ckpt_dense", d["docs"]), BM25(d["docs"]), w=args.w)
+    hybrid = HybridRetriever(DenseRetriever(models_dir(args) / "ckpt_dense", d["docs"]), BM25(d["docs"], **PRESETS[args.bm25]), w=args.w)
     cands, hybrid_scores = hybrid.search(rev_lists, args.K)
     log(f"first stage done for {len(rev_lists)} test queries, scoring {cands.size} (query, item) pairs with the cross-encoder")
-    ce_scores = cached_ce_scores(work, d["docs"], cands, rev_lists)
+    ce_scores = cached_ce_scores(work, models_dir(args) / "ckpt_ce", d["docs"], cands, rev_lists)
     write_submission(work / "submission.csv", d["te_qid"], d["item_ids"], reorder(cands, fuse(ce_scores, hybrid_scores, args.lam)))
 
 
@@ -169,16 +175,18 @@ STAGES = {"data": stage_data, "bm25": stage_bm25, "mlm": stage_mlm, "dense": sta
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("stage", choices=STAGES)
-    p.add_argument("--work", default=str(WORK_DIR), help="checkpoints are written here")
+    p.add_argument("--work", default=str(WORK_DIR), help="results are written here (and checkpoints, unless --models is given)")
+    p.add_argument("--models", default="", help="folder with ckpt_mlm / ckpt_dense / ckpt_ce to read (and train into); default: --work")
     p.add_argument("--no_grad_ckpt", action="store_true", help="faster but needs more GPU memory")
     p.add_argument("--mlm_epochs", type=int, default=2)
     p.add_argument("--mlm_lr", type=float, default=5e-5)
     p.add_argument("--mlm_batch", type=int, default=32)
-    p.add_argument("--init", default="", help="dense and ce: checkpoint to start from (default <work>/ckpt_mlm)")
+    p.add_argument("--init", default="", help="dense and ce: checkpoint to start from (default <models>/ckpt_mlm)")
     p.add_argument("--dense_epochs", type=int, default=2)
     p.add_argument("--dense_lr", type=float, default=2e-5)
     p.add_argument("--dense_batch", type=int, default=32)
     p.add_argument("--temp", type=float, default=0.05, help="InfoNCE temperature")
+    p.add_argument("--bm25", choices=sorted(PRESETS), default="tuned", help="BM25 setting: basic (plain formula) or tuned (stop words removed, 1 + log tf query weights, k1=2)")
     p.add_argument("--w", type=float, default=0.85, help="hybrid: weight of the dense score (BM25 gets 1 - w)")
     p.add_argument("--ce_epochs", type=int, default=2)
     p.add_argument("--ce_lr", type=float, default=2e-5)
