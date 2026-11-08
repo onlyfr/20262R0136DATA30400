@@ -11,6 +11,7 @@ N_VAL = 2000
 
 ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR = ROOT / "dataset"
+WORK_DIR = ROOT / "outputs"          # checkpoints and reports (git-ignored)
 
 
 def log(*a):

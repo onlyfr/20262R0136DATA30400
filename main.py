@@ -6,11 +6,12 @@ Each commit adds one stage to STAGES.
 """
 import argparse
 import random
+from pathlib import Path
 
 import numpy as np
 
 from src.bm25 import BM25, query_text
-from src.common import SEED, load_data, log, recall
+from src.common import SEED, WORK_DIR, load_data, log, recall
 
 
 def seed_everything(seed=SEED):
@@ -42,12 +43,25 @@ def stage_bm25(args):
     log("BM25 val " + " | ".join(f"R@{k} {100 * recall(top, gold, k):.2f}" for k in (1, 10, 50, 100)))
 
 
-STAGES = {"data": stage_data, "bm25": stage_bm25}
+def stage_mlm(args):
+    """Domain-adaptive MLM -> <work>/ckpt_mlm."""
+    from src.dense import train_mlm      # imported here so the CPU-only stages above do not need torch
+    train_mlm(load_data(), Path(args.work) / "ckpt_mlm", epochs=args.mlm_epochs, lr=args.mlm_lr, batch=args.mlm_batch,
+              max_steps=args.max_steps, grad_ckpt=not args.no_grad_ckpt)
+
+
+STAGES = {"data": stage_data, "bm25": stage_bm25, "mlm": stage_mlm}
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("stage", choices=STAGES)
+    p.add_argument("--work", default=str(WORK_DIR), help="checkpoints are written here")
+    p.add_argument("--max_steps", type=int, default=0, help="debug: stop each epoch after this many steps (0 = full)")
+    p.add_argument("--no_grad_ckpt", action="store_true", help="faster but needs more GPU memory")
+    p.add_argument("--mlm_epochs", type=int, default=2)
+    p.add_argument("--mlm_lr", type=float, default=5e-5)
+    p.add_argument("--mlm_batch", type=int, default=32)
     args = p.parse_args()
     seed_everything()
     STAGES[args.stage](args)
