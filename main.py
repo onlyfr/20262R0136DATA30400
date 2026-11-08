@@ -11,7 +11,7 @@ from pathlib import Path
 import numpy as np
 
 from src.bm25 import BM25, query_text
-from src.common import SEED, WORK_DIR, load_data, log, recall, topk_indices, write_submission
+from src.common import SEED, WORK_DIR, load_data, log, recall, save_runs, topk_indices, write_submission
 
 
 def seed_everything(seed=SEED):
@@ -50,16 +50,28 @@ def stage_mlm(args):
               grad_ckpt=not args.no_grad_ckpt)
 
 
+def mlm_checkpoint(args, work):
+    """Starting point of the bi-encoder / cross-encoder: --init, else <work>/ckpt_mlm.  Stops early with a clear message."""
+    path = Path(args.init) if args.init else Path(work) / "ckpt_mlm"
+    if not (path / "config.json").exists():
+        raise SystemExit(f"MLM checkpoint not found: {path}\n"
+                         f"Run `python main.py mlm --work {work}` first, or point to an existing one with --init <dir> "
+                         f"(e.g. --init outputs/ckpt_mlm).")
+    return str(path)
+
+
 def stage_dense(args):
     """Bi-encoder training (from the MLM checkpoint) -> <work>/ckpt_dense, then dense-only retrieval on val."""
     from src.dense import DenseRetriever, train_dense
     d, work = load_data(), Path(args.work)
     ckpt = work / "ckpt_dense"
-    train_dense(d, str(args.init or work / "ckpt_mlm"), ckpt, epochs=args.dense_epochs, lr=args.dense_lr, batch=args.dense_batch,
-                temp=args.temp, grad_ckpt=not args.no_grad_ckpt)
+    init = mlm_checkpoint(args, work) if not (ckpt / "model.safetensors").exists() else ""      # only needed for training
+    train_dense(d, init, ckpt, epochs=args.dense_epochs, lr=args.dense_lr, batch=args.dense_batch, temp=args.temp,
+                grad_ckpt=not args.no_grad_ckpt)
     val = d["val"]
     top = DenseRetriever(ckpt, d["docs"]).search([d["tr_rev"][i] for i in val], 100)
     gold = d["tr_gold"][val]
+    save_runs(args.work, val_qid=np.array(d["tr_qid"])[val], val_gold=gold, dense_top=top)
     log("dense val " + " | ".join(f"R@{k} {100 * recall(top, gold, k):.2f}" for k in (1, 10, 50, 100)))
 
 
@@ -76,6 +88,7 @@ def stage_hybrid(args):
         dense_s, bm25_s = hybrid.parts(rev_lists[s: s + 500])
         for w in weights:
             tops[w].append(topk_indices(hybrid.mix(dense_s, bm25_s, w), 100))
+    save_runs(args.work, val_qid=np.array(d["tr_qid"])[val], val_gold=gold, hybrid_top=np.vstack(tops[args.w]))
     for w in weights:
         top = np.vstack(tops[w])
         name = "BM25 only" if w == 0 else "dense only" if w == 1 else f"w={w}" + (" (default)" if w == args.w else "")
@@ -91,13 +104,15 @@ def stage_ce(args):
     dense = DenseRetriever(work / "ckpt_dense", d["docs"])
     ckpt = work / "ckpt_ce"
     if not (ckpt / "head.pt").exists():
+        init = mlm_checkpoint(args, work)                      # check before the slow negative mining
         negs = mine_negatives(dense, d, args.ce_pool)
-        train_ce(d, work / "ckpt_mlm", ckpt, negs, epochs=args.ce_epochs, lr=args.ce_lr, queries_per_step=args.ce_queries,
+        train_ce(d, init, ckpt, negs, epochs=args.ce_epochs, lr=args.ce_lr, queries_per_step=args.ce_queries,
                  group=args.ce_group, grad_ckpt=not args.no_grad_ckpt)
     val = d["val"]
     rev_lists, gold = [d["tr_rev"][i] for i in val], d["tr_gold"][val]
     cands, hybrid_scores = HybridRetriever(dense, BM25(d["docs"]), w=args.w).search(rev_lists, args.K)
     ce_scores = CEScorer(ckpt, d["docs"]).score(cands, rev_lists)
+    save_runs(work, val_qid=np.array(d["tr_qid"])[val], val_gold=gold, cands=cands, hybrid_scores=hybrid_scores, ce_scores=ce_scores)
     for name, top in (("hybrid (first stage)", cands),
                       ("CE only", reorder(cands, ce_scores)),
                       (f"fusion lam={args.lam}", reorder(cands, fuse(ce_scores, hybrid_scores, args.lam)))):
@@ -159,7 +174,7 @@ def main():
     p.add_argument("--mlm_epochs", type=int, default=2)
     p.add_argument("--mlm_lr", type=float, default=5e-5)
     p.add_argument("--mlm_batch", type=int, default=32)
-    p.add_argument("--init", default="", help="dense: checkpoint to start from (default <work>/ckpt_mlm)")
+    p.add_argument("--init", default="", help="dense and ce: checkpoint to start from (default <work>/ckpt_mlm)")
     p.add_argument("--dense_epochs", type=int, default=2)
     p.add_argument("--dense_lr", type=float, default=2e-5)
     p.add_argument("--dense_batch", type=int, default=32)

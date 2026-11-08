@@ -91,6 +91,17 @@ def recall(top, gold, k):
     return float((top[:, :k] == gold[:, None]).any(axis=1).mean())
 
 
+# ------------------------------------------------------------------ per-query validation results
+def save_runs(work, **arrays):
+    """Merge arrays into <work>/val_runs.npz (query ids, gold, rankings, scores of the validation queries), so that two
+    runs can later be compared query by query (paired) instead of only through their averages."""
+    path = Path(work) / "val_runs.npz"
+    runs = dict(np.load(path)) if path.exists() else {}
+    runs.update(arrays)
+    Path(work).mkdir(parents=True, exist_ok=True)
+    np.savez(path, **runs)
+
+
 # ------------------------------------------------------------------ submission
 def write_submission(path, qids, item_ids, topk):
     """Write the Kaggle csv (query_id, item_id_1 .. item_id_10; best item first) and check its format."""

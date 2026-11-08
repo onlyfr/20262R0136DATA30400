@@ -1,6 +1,5 @@
 """BERT side of the pipeline: shared text packing and the domain-adaptive MLM."""
 import hashlib
-import json
 import time
 from pathlib import Path
 
@@ -9,7 +8,7 @@ import torch
 import torch.nn.functional as F
 from transformers import AutoModel, AutoModelForMaskedLM, AutoTokenizer, get_linear_schedule_with_warmup
 
-from src.bm25 import BM25, query_text
+from src.bm25 import query_text
 from src.common import SEED, log, topk_indices, zrow
 
 BASE = "bert-base-uncased"
@@ -159,11 +158,34 @@ def embed_docs(model, tok, texts, device):
     return embed(model, torch.as_tensor(ids, device=device), torch.as_tensor(mask, device=device))
 
 
-def train_dense(d, init, out, epochs=2, lr=2e-5, batch=32, temp=0.05, grad_ckpt=True):
+def leaf_batches(fit, leaves, rng, batch=32, per_leaf=8):
+    """One epoch of batches in which most in-batch negatives are siblings (items of the same product category).
+
+    A "leaf" is the last node of a query's category path (e.g. "Kitchen & Dining > ... > Cups, Mugs, & Saucers"; the whole
+    path string identifies it).  Procedure: shuffle the fit queries, collect them per leaf, cut every leaf's list into
+    chunks of exactly `per_leaf` queries (a leaf's last, smaller remainder is dropped for this epoch), shuffle all chunks and
+    put `batch // per_leaf` chunks into a batch.  So a batch = batch/per_leaf leaves x per_leaf queries (32 = 4 x 8),
+    all chunk combinations random.  The dropped queries differ from epoch to epoch.  Returns (batches, stats)."""
+    chunks_per_batch = batch // per_leaf
+    by_leaf = {}
+    for i in rng.permutation(fit):
+        by_leaf.setdefault(leaves[i], []).append(i)
+    chunks = [np.array(q[s: s + per_leaf]) for q in by_leaf.values() for s in range(0, len(q) - per_leaf + 1, per_leaf)]
+    order = rng.permutation(len(chunks))
+    batches = [np.concatenate([chunks[j] for j in order[s: s + chunks_per_batch]])
+               for s in range(0, len(order) - chunks_per_batch + 1, chunks_per_batch)]
+    stats = dict(leaves=len(by_leaf), batches=len(batches), used=len(batches) * batch, dropped=len(fit) - len(batches) * batch,
+                 distinct_leaves=float(np.mean([len({leaves[i] for i in b}) for b in batches])))
+    return batches, stats
+
+
+def train_dense(d, init, out, epochs=2, lr=2e-5, batch=32, temp=0.05, grad_ckpt=True, per_leaf=8):
     """Bi-encoder: query = the 5 concatenated reviews, doc = the gold item's text, one shared BERT (started from `init`).
-    InfoNCE with in-batch negatives: every other item in the batch is a negative for a query.  The fit queries are cut into
-    random batches.  All gold item ids are distinct, so no item appears twice in a batch; near-identical products listed
-    under different ids can still act as (unavoidable) false negatives."""
+    InfoNCE with in-batch negatives: every other item in the batch is a negative for a query.  The batches are built by
+    `leaf_batches`: groups of `per_leaf` queries from one product category, so the in-batch negatives are mostly items of
+    the same or sibling categories (hard negatives), not random items that any model separates trivially.  All gold item ids
+    are distinct, so no item appears twice in a batch; near-identical products listed under different ids can still act as
+    (unavoidable) false negatives.  Category paths are used only here, to form training batches (test queries have none)."""
     out = Path(out)
     if (out / "model.safetensors").exists():
         log(f"{out} already exists, skipping training (delete it to retrain)")
@@ -175,12 +197,13 @@ def train_dense(d, init, out, epochs=2, lr=2e-5, batch=32, temp=0.05, grad_ckpt=
         model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     rng = np.random.RandomState(SEED)
 
-    def epoch_batches():
-        perm = rng.permutation(d["fit"])
-        batches = [perm[s: s + batch] for s in range(0, len(perm) - batch + 1, batch)]      # drop the incomplete last batch
-        return batches
-
-    plans = [epoch_batches() for _ in range(epochs)]
+    plans = []
+    for epoch in range(epochs):
+        plan, st = leaf_batches(d["fit"], d["tr_cat"], rng, batch, per_leaf)
+        plans.append(plan)
+        log(f"epoch {epoch + 1} batches: {st['batches']} x {batch} = {batch // per_leaf} leaves x {per_leaf} queries | "
+            f"{st['leaves']} leaves in fit | {st['distinct_leaves']:.2f} distinct leaves per batch (mean) | "
+            f"used {st['used']} of {len(d['fit'])} fit queries, dropped {st['dropped']} (leaf remainders, unfilled last batch)")
     total = sum(len(p) for p in plans)
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.01)
     sched = get_linear_schedule_with_warmup(opt, int(0.1 * total), total)
