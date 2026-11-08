@@ -11,7 +11,7 @@ from pathlib import Path
 import numpy as np
 
 from src.bm25 import BM25, query_text
-from src.common import SEED, WORK_DIR, load_data, log, recall, topk_indices
+from src.common import SEED, WORK_DIR, load_data, log, recall, topk_indices, write_submission
 
 
 def seed_everything(seed=SEED):
@@ -105,7 +105,50 @@ def stage_ce(args):
     log(f"candidate ceiling: R@{args.K} {100 * recall(cands, gold, args.K):.2f}  (no reranking can exceed it)")
 
 
-STAGES = {"data": stage_data, "bm25": stage_bm25, "mlm": stage_mlm, "dense": stage_dense, "hybrid": stage_hybrid, "ce": stage_ce}
+def cached_ce_scores(work, docs, cands, rev_lists):
+    """Test-set cross-encoder scores (the slow part), cached in <work>/ce_scores_test.npz.
+    Reused only if the checkpoint files, the test reviews, and the candidate ids *and their order* are all identical."""
+    import hashlib
+    import json
+    from src.dense import md5_file
+    from src.rerank import CEScorer
+    ckpt = work / "ckpt_ce"
+    key = hashlib.md5(json.dumps([md5_file(ckpt / "model.safetensors"), md5_file(ckpt / "head.pt"),
+                                  hashlib.md5(json.dumps(rev_lists).encode()).hexdigest()]).encode()).hexdigest()
+    path = work / "ce_scores_test.npz"
+    if path.exists():
+        z = np.load(path)
+        if str(z["key"]) == key and z["cands"].shape == cands.shape and (z["cands"] == cands).all():
+            log(f"loaded cross-encoder scores from {path}")
+            return z["scores"]
+    scores = CEScorer(ckpt, docs).score(cands, rev_lists)
+    np.savez(path, key=key, cands=cands, scores=scores)
+    return scores
+
+
+def stage_predict(args):
+    """Test queries: hybrid top-K -> cross-encoder -> fusion -> top-10, written to <work>/submission.csv."""
+    from src.dense import DenseRetriever, HybridRetriever
+    from src.rerank import fuse, reorder
+    d, work = load_data(), Path(args.work)
+    rev_lists = d["te_rev"]
+    hybrid = HybridRetriever(DenseRetriever(work / "ckpt_dense", d["docs"]), BM25(d["docs"]), w=args.w)
+    cands, hybrid_scores = hybrid.search(rev_lists, args.K)
+    log(f"first stage done for {len(rev_lists)} test queries, scoring {cands.size} (query, item) pairs with the cross-encoder")
+    ce_scores = cached_ce_scores(work, d["docs"], cands, rev_lists)
+    write_submission(work / "submission.csv", d["te_qid"], d["item_ids"], reorder(cands, fuse(ce_scores, hybrid_scores, args.lam)))
+
+
+def stage_all(args):
+    """The whole pipeline from scratch (every training stage is skipped when its checkpoint already exists)."""
+    for stage in ("mlm", "dense", "ce", "predict"):
+        log(f"===== {stage} =====")
+        seed_everything()          # same random state as running this stage on its own
+        STAGES[stage](args)
+
+
+STAGES = {"data": stage_data, "bm25": stage_bm25, "mlm": stage_mlm, "dense": stage_dense, "hybrid": stage_hybrid, "ce": stage_ce,
+          "predict": stage_predict, "all": stage_all}
 
 
 def main():

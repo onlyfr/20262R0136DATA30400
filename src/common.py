@@ -1,4 +1,5 @@
 """Shared basics: constants, data loading / cleaning / split."""
+import csv
 import html
 import json
 import re
@@ -7,6 +8,7 @@ from pathlib import Path
 import numpy as np
 
 SEED = 42
+TOP_K = 10                           # items per query in the submission
 N_VAL = 2000
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -87,3 +89,26 @@ def topk_indices(scores, k):
 def recall(top, gold, k):
     """Fraction of queries whose gold item is within the first k of `top`."""
     return float((top[:, :k] == gold[:, None]).any(axis=1).mean())
+
+
+# ------------------------------------------------------------------ submission
+def write_submission(path, qids, item_ids, topk):
+    """Write the Kaggle csv (query_id, item_id_1 .. item_id_10; best item first) and check its format."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    header = ["query_id"] + [f"item_id_{r}" for r in range(1, TOP_K + 1)]
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(header)
+        for qid, row in zip(qids, topk[:, :TOP_K]):
+            w.writerow([qid] + [item_ids[j] for j in row])
+    with open(path, newline="", encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        rows = list(reader)
+    assert reader.fieldnames == header
+    assert [r["query_id"] for r in rows] == list(qids)
+    valid = set(item_ids)
+    for r in rows:
+        ids = [r[f"item_id_{k}"] for k in range(1, TOP_K + 1)]
+        assert len(set(ids)) == TOP_K and all(i in valid for i in ids)
+    log(f"saved submission: {path} ({len(rows)} rows)")
