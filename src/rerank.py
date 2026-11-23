@@ -1,4 +1,12 @@
-"""Cross-encoder reranker and score fusion."""
+"""Cross-encoder reranker and score fusion.
+
+Differences from BERT (the backbone is now RoBERTa-base, see src/dense.py):
+  - Input layout <s> review_1 </s> ... review_n </s> item </s>: the same positions as BERT's [CLS] ... [SEP] item [SEP].
+    (RoBERTa's own pair format puts a double </s></s> between two segments; it is not used here.)
+  - RoBERTa has a single token type (config.type_vocab_size == 1).  `pack_pairs` still builds token_type_ids (0 for the reviews,
+    1 for the item, as BERT needs them), but `logits` passes them to the encoder only when the model has more than one type.
+  - The classification head reads the hidden state of the first token (<s> for RoBERTa, [CLS] for BERT).
+"""
 import time
 from pathlib import Path
 
@@ -61,7 +69,10 @@ def pack_pairs(tok, pairs):
 def logits(enc, head, batch, device):
     ids, mask, tt = (torch.as_tensor(x, device=device) for x in batch)
     with autocast(device):
-        cls = enc(input_ids=ids, attention_mask=mask, token_type_ids=tt).last_hidden_state[:, 0]
+        # BERT version (token types always passed; fails on RoBERTa, whose type vocabulary has size 1):
+        # cls = enc(input_ids=ids, attention_mask=mask, token_type_ids=tt).last_hidden_state[:, 0]
+        kw = {"token_type_ids": tt} if enc.config.type_vocab_size > 1 else {}        # RoBERTa has a single token type
+        cls = enc(input_ids=ids, attention_mask=mask, **kw).last_hidden_state[:, 0]
     return head(cls.float()).squeeze(-1)
 
 

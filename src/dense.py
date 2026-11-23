@@ -1,4 +1,14 @@
-"""BERT side of the pipeline: shared text packing and the domain-adaptive MLM."""
+"""BERT side of the pipeline: shared text packing and the domain-adaptive MLM.
+
+Backbone: the pipeline was built and first measured with bert-base-uncased; `BASE` below is now FacebookAI/roberta-base.
+Differences from BERT that matter in this file:
+  - Special tokens are <s> (tok.cls_token_id), </s> (tok.sep_token_id), <mask> and <pad>.  The code reads them from the tokenizer,
+    so "[CLS] r1 [SEP] r2 [SEP] ..." in the docstrings below is <s> r1 </s> r2 </s> ... for RoBERTa.
+  - The tokenizer is a case-sensitive byte-level BPE (vocabulary 50,265); bert-base-uncased lower-cases and uses WordPiece
+    (vocabulary 30,522).  The same text can therefore take a different number of tokens, so QUERY_LEN / DOC_LEN cover slightly
+    different amounts of text.
+  - RoBERTa was pre-trained without next-sentence prediction and has a single token type, so no token_type_ids are used anywhere.
+"""
 import hashlib
 import time
 from pathlib import Path
@@ -11,7 +21,8 @@ from transformers import AutoModel, AutoModelForMaskedLM, AutoTokenizer, get_lin
 from src.bm25 import query_text
 from src.common import SEED, log, topk_indices, zrow
 
-BASE = "bert-base-uncased"
+# BASE = "bert-base-uncased"    # the original backbone (c10); not compatible with the checkpoints trained from RoBERTa
+BASE = "FacebookAI/roberta-base"
 QUERY_LEN = 512        # token budget of the 5 concatenated reviews
 DOC_LEN = 256          # token budget of an item text
 
@@ -37,7 +48,8 @@ def md5_file(path):
 def concat_reviews(tok, rev_list, max_len=QUERY_LEN):
     """[CLS] r1 [SEP] r2 [SEP] ... for every query (a list of reviews).
     Every non-empty review gets an equal share of the max_len token budget, so one long review cannot push the others out.
-    Returns padded (input_ids, attention_mask) as int64 numpy arrays."""
+    Returns padded (input_ids, attention_mask) as int64 numpy arrays.
+    (RoBERTa: <s> r1 </s> r2 </s> ...; the special tokens come from the tokenizer.)"""
     seqs = []
     for reviews in rev_list:
         rs = [r for r in reviews if r] or [""]
