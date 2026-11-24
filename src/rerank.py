@@ -18,8 +18,8 @@ from transformers import AutoModel, AutoTokenizer, get_linear_schedule_with_warm
 from src.common import SEED, log, zrow
 from src.dense import autocast, get_device
 
-QUERY_LEN = 256        # token budget of the 5 reviews
-DOC_LEN = 128          # token budget of the item
+QUERY_LEN = 320        # token budget of the reviews block: [CLS], the reviews and their [SEP]s
+DOC_LEN = 191          # token budget of the item; with its [SEP] a pair is at most 512 tokens (RoBERTa's limit)
 
 
 # ------------------------------------------------------------------ input
@@ -40,15 +40,25 @@ def review_tokens(tok, rev_lists):
     return out
 
 
+def water_fill(lens, budget):
+    """Token cap per review: the shortest reviews keep all their tokens, the others share what is left equally."""
+    caps, left = [0] * len(lens), max(budget, 0)
+    for r, i in enumerate(np.argsort(lens, kind="stable")):
+        caps[i] = min(lens[i], left // (len(lens) - r))
+        left -= caps[i]
+    return caps
+
+
 def pack_pairs(tok, pairs):
     """[CLS] review_1 [SEP] ... review_n [SEP] item [SEP] for every (review token lists, item token list) pair.
-    The reviews share QUERY_LEN tokens equally; token types are 0 for the reviews and 1 for the item.
+    The reviews share the QUERY_LEN budget by water-filling (a short review leaves its unused share to the longer ones);
+    token types are 0 for the reviews and 1 for the item.
     Returns padded (input_ids, attention_mask, token_type_ids) as int64 numpy arrays."""
     seqs, types = [], []
     for revs, doc in pairs:
-        cap = max(8, (QUERY_LEN - 1) // max(1, len(revs)) - 1)
+        caps = water_fill([len(r) for r in revs], QUERY_LEN - 1 - len(revs))
         ids = [tok.cls_token_id]
-        for r in revs:
+        for r, cap in zip(revs, caps):
             ids += r[:cap] + [tok.sep_token_id]
         if not revs:
             ids.append(tok.sep_token_id)
@@ -63,6 +73,7 @@ def pack_pairs(tok, pairs):
         ids[k, : len(s)] = s
         mask[k, : len(s)] = 1
         tt[k, : len(t)] = t
+    assert ids.shape[1] <= 512, ids.shape
     return ids, mask, tt
 
 
