@@ -22,7 +22,7 @@ from src.bm25 import query_text
 from src.common import SEED, log, topk_indices, zrow
 
 # BASE = "bert-base-uncased"    # the original backbone (c10); not compatible with the checkpoints trained from RoBERTa
-BASE = "FacebookAI/roberta-base"
+BASE = "FacebookAI/roberta-large"
 QUERY_LEN = 512        # token budget of the 5 concatenated reviews
 DOC_LEN = 256          # token budget of an item text
 

@@ -6,8 +6,17 @@ Differences from BERT (the backbone is now RoBERTa-base, see src/dense.py):
   - RoBERTa has a single token type (config.type_vocab_size == 1).  `pack_pairs` still builds token_type_ids (0 for the reviews,
     1 for the item, as BERT needs them), but `logits` passes them to the encoder only when the model has more than one type.
   - The classification head reads the hidden state of the first token (<s> for RoBERTa, [CLS] for BERT).
+
+Reviews block of a pair (QUERY_LEN tokens):
+  - default: every review keeps the first tokens of its water-fill share (`pack_pairs`).
+  - `select=True` (main.py --select): a query whose reviews do not fit the block lets the sentences of all its reviews compete
+    for it, separately for every candidate item: highest IDF-weighted word overlap with the item (per token) first.  Queries that
+    fit are unchanged.  Used in training and in inference (the cross-encoder must be trained with the same setting).
 """
+import math
+import re
 import time
+from collections import Counter
 from pathlib import Path
 
 import numpy as np
@@ -30,16 +39,6 @@ def tokenize_all(tok, texts, max_len, chunk=2000):
     return ids
 
 
-def review_tokens(tok, rev_lists):
-    """Per query: the token-id lists of its non-empty reviews."""
-    flat = tokenize_all(tok, [r for revs in rev_lists for r in revs], QUERY_LEN)
-    out, pos = [], 0
-    for revs in rev_lists:
-        out.append([t for t in flat[pos: pos + len(revs)] if t])
-        pos += len(revs)
-    return out
-
-
 def water_fill(lens, budget):
     """Token cap per review: the shortest reviews keep all their tokens, the others share what is left equally."""
     caps, left = [0] * len(lens), max(budget, 0)
@@ -47,6 +46,78 @@ def water_fill(lens, budget):
         caps[i] = min(lens[i], left // (len(lens) - r))
         left -= caps[i]
     return caps
+
+
+SENT_SPLIT, WORD = re.compile(r"(?<=[.!?])(?=\s)"), re.compile(r"[a-z0-9]+")
+
+
+def item_stats(docs):
+    """For sentence selection: the word set of every item, the IDF of every catalog word and the IDF of an unseen word."""
+    words = [set(WORD.findall(t.lower())) for t in docs]
+    df = Counter(w for s in words for w in s)
+    return words, {w: math.log(len(words) / c) for w, c in df.items()}, math.log(len(words))
+
+
+def review_blocks(tok, rev_lists, stats=None):
+    """Per query: (needs_selection, token lists of its non-empty reviews, sentences of every review or None).
+    A query needs selection when the water-fill caps cut a review.  Sentences (token ids, [(word, idf)]) are only prepared when
+    `stats` (from item_stats) is given, i.e. for select=True; without it every block is just the review tokens."""
+    flat = tokenize_all(tok, [r for revs in rev_lists for r in revs], QUERY_LEN)
+    kept_q, pos = [], 0
+    for revs in rev_lists:
+        toks = flat[pos: pos + len(revs)]
+        pos += len(revs)
+        kept_q.append([(r, t) for r, t in zip(revs, toks) if t])
+    if stats is None:
+        return [(False, [t for _, t in kept], None) for kept in kept_q]
+    _, idf, unseen = stats
+    cut_q, pieces = [], []
+    for kept in kept_q:
+        caps = water_fill([len(t) for _, t in kept], QUERY_LEN - 1 - len(kept))
+        cut = any(c < len(t) for (_, t), c in zip(kept, caps))
+        cut_q.append(cut)
+        pieces.append([[x for x in SENT_SPLIT.split(text) if x.strip()] for text, _ in kept] if cut else None)
+    ids = tokenize_all(tok, [x for pq in pieces if pq for pr in pq for x in pr], 10 ** 6)
+    out, k = [], 0
+    for kept, cut, pq in zip(kept_q, cut_q, pieces):
+        sents = None
+        if cut:
+            sents = []
+            for pr in pq:
+                row = []
+                for x in pr:
+                    if ids[k]:
+                        row.append((ids[k], [(w, idf.get(w, unseen)) for w in set(WORD.findall(x.lower()))]))
+                    k += 1
+                sents.append(row)
+        out.append((cut, [t for _, t in kept], sents))
+    return out
+
+
+def reviews_for(block, item_words=None):
+    """Token lists of the reviews of one (query, item) pair; `item_words` (word set of the item) is needed for blocks that
+    need selection.  The sentences are ranked by IDF-weighted overlap with the item per token (ties: reading order), taken
+    while they fit the block, the best one that no longer fits is cut to the remaining space; the chosen sentences go back to
+    their review in reading order."""
+    cut, toks, sents = block
+    if not cut:
+        return toks
+    budget = QUERY_LEN - 1 - len(toks)
+    flat = [(r, ids, ws) for r, row in enumerate(sents) for ids, ws in row]
+    score = [sum(v for w, v in ws if w in item_words) / len(ids) for _, ids, ws in flat]
+    take, used, skipped = {}, 0, []
+    for i in sorted(range(len(flat)), key=lambda i: (-score[i], i)):
+        n = len(flat[i][1])
+        if used + n <= budget:
+            take[i], used = flat[i][1], used + n
+        else:
+            skipped.append(i)
+    if used < budget and skipped:
+        take[skipped[0]] = flat[skipped[0]][1][: budget - used]
+    out = [[] for _ in sents]
+    for i in sorted(take):
+        out[flat[i][0]] += take[i]
+    return [r for r in out if r]
 
 
 def pack_pairs(tok, pairs):
@@ -95,7 +166,7 @@ def mine_negatives(dense, d, pool=30):
     return np.array([[x for x in row if x != g][:pool] for row, g in zip(top, d["tr_gold"][fit])], dtype=np.int64)
 
 
-def train_ce(d, init, out, negs, epochs=2, lr=2e-5, queries_per_step=8, group=4, grad_ckpt=True):
+def train_ce(d, init, out, negs, epochs=2, lr=2e-5, queries_per_step=8, group=4, grad_ckpt=True, select=False):
     """Cross-encoder (BERT from `init` + linear head on [CLS]).  Every query is shown with its gold item and group-1 hard
     negatives drawn from negs[query]; a softmax over these `group` scores is trained to pick the gold item (listwise loss)."""
     out = Path(out)
@@ -110,7 +181,9 @@ def train_ce(d, init, out, negs, epochs=2, lr=2e-5, queries_per_step=8, group=4,
         enc.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     fit, gold = d["fit"], d["tr_gold"][d["fit"]]
     docs = tokenize_all(tok, d["docs"], DOC_LEN)
-    revs = review_tokens(tok, [d["tr_rev"][i] for i in fit])
+    stats = item_stats(d["docs"]) if select else None
+    blocks = review_blocks(tok, [d["tr_rev"][i] for i in fit], stats)
+    log(f"CE reviews block: {'sentence selection for ' + str(sum(b[0] for b in blocks)) + ' of ' + str(len(blocks)) + ' queries' if select else 'first tokens of every review'}")
     rng = np.random.RandomState(SEED)
     params = list(enc.parameters()) + list(head.parameters())
     opt = torch.optim.AdamW(params, lr=lr, weight_decay=0.01)
@@ -127,7 +200,7 @@ def train_ce(d, init, out, negs, epochs=2, lr=2e-5, queries_per_step=8, group=4,
             pairs = []
             for j in order[step * queries_per_step: (step + 1) * queries_per_step]:
                 items = [int(gold[j])] + [int(x) for x in rng.choice(negs[j], group - 1, replace=False)]
-                pairs += [(revs[j], docs[it]) for it in items]               # the gold item comes first
+                pairs += [(reviews_for(blocks[j], stats[0][it] if select else None), docs[it]) for it in items]   # the gold item comes first
             scores = logits(enc, head, pack_pairs(tok, pairs), device).view(-1, group)
             loss = F.cross_entropy(scores, torch.zeros(len(scores), dtype=torch.long, device=device))
             opt.zero_grad(set_to_none=True)
@@ -153,7 +226,9 @@ def train_ce(d, init, out, negs, epochs=2, lr=2e-5, queries_per_step=8, group=4,
 class CEScorer:
     """Scores (query, candidate item) pairs with a trained cross-encoder."""
 
-    def __init__(self, ckpt, docs):
+    def __init__(self, ckpt, docs, select=False):
+        self.select = select
+        self.stats = item_stats(docs) if select else None
         self.device = get_device()
         self.tok = AutoTokenizer.from_pretrained(str(ckpt))
         self.enc = AutoModel.from_pretrained(str(ckpt)).to(self.device).eval()
@@ -164,11 +239,11 @@ class CEScorer:
     @torch.no_grad()
     def score(self, cands, rev_lists, queries_per_batch=8, pair_batch=200):
         """cands: (n_queries, K) item indices.  Returns the (n_queries, K) cross-encoder scores."""
-        revs = review_tokens(self.tok, rev_lists)
+        blocks = review_blocks(self.tok, rev_lists, self.stats)
         out = np.empty(cands.shape, dtype=np.float32)
         for s in range(0, len(rev_lists), queries_per_batch):
             qs = range(s, min(s + queries_per_batch, len(rev_lists)))
-            pairs = [(revs[j], self.docs[it]) for j in qs for it in cands[j]]
+            pairs = [(reviews_for(blocks[j], self.stats[0][it] if self.select else None), self.docs[it]) for j in qs for it in cands[j]]
             scores = [logits(self.enc, self.head, pack_pairs(self.tok, pairs[a: a + pair_batch]), self.device).cpu().numpy()
                       for a in range(0, len(pairs), pair_batch)]
             out[s: s + len(qs)] = np.concatenate(scores).reshape(len(qs), cands.shape[1])
