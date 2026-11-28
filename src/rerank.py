@@ -1,18 +1,20 @@
 """Cross-encoder reranker and score fusion.
 
-Differences from BERT (the backbone is now RoBERTa-base, see src/dense.py):
-  - Input layout <s> review_1 </s> ... review_n </s> item </s>: the same positions as BERT's [CLS] ... [SEP] item [SEP].
-    (RoBERTa's own pair format puts a double </s></s> between two segments; it is not used here.)
+Backbone: RoBERTa-large (`BASE` in src/dense.py); the special tokens are read from the tokenizer.
+  - Input layout <s> review_1 </s> ... review_n </s> item </s>.  (RoBERTa's own pair format puts a double </s></s> between two
+    segments; it is not used here.)
   - RoBERTa has a single token type (config.type_vocab_size == 1).  `pack_pairs` still builds token_type_ids (0 for the reviews,
-    1 for the item, as BERT needs them), but `logits` passes them to the encoder only when the model has more than one type.
-  - The classification head reads the hidden state of the first token (<s> for RoBERTa, [CLS] for BERT).
+    1 for the item), but `logits` passes them to the encoder only when the model has more than one type.
+  - The classification head reads the hidden state of the first token (<s>).
 
 Reviews block of a pair (QUERY_LEN tokens):
-  - default: every review keeps the first tokens of its water-fill share (`pack_pairs`).
-  - `select=True` (main.py --select): a query whose reviews do not fit the block lets the sentences of all its reviews compete
+  - `select=False` (main.py --no_select, ablation): every review keeps the first tokens of its water-fill share (`pack_pairs`).
+  - `select=True` (default): a query whose reviews do not fit the block lets the sentences of all its reviews compete
     for it, separately for every candidate item: highest IDF-weighted word overlap with the item (per token) first.  Queries that
-    fit are unchanged.  Used in training and in inference (the cross-encoder must be trained with the same setting).
+    fit are unchanged.  A cross-encoder must be used with the setting it was trained with: train_ce stores it in
+    <checkpoint>/ce_config.json and CEScorer reads it back, so inference needs no flag.
 """
+import json
 import math
 import re
 import time
@@ -151,8 +153,6 @@ def pack_pairs(tok, pairs):
 def logits(enc, head, batch, device):
     ids, mask, tt = (torch.as_tensor(x, device=device) for x in batch)
     with autocast(device):
-        # BERT version (token types always passed; fails on RoBERTa, whose type vocabulary has size 1):
-        # cls = enc(input_ids=ids, attention_mask=mask, token_type_ids=tt).last_hidden_state[:, 0]
         kw = {"token_type_ids": tt} if enc.config.type_vocab_size > 1 else {}        # RoBERTa has a single token type
         cls = enc(input_ids=ids, attention_mask=mask, **kw).last_hidden_state[:, 0]
     return head(cls.float()).squeeze(-1)
@@ -166,8 +166,17 @@ def mine_negatives(dense, d, pool=30):
     return np.array([[x for x in row if x != g][:pool] for row, g in zip(top, d["tr_gold"][fit])], dtype=np.int64)
 
 
-def train_ce(d, init, out, negs, epochs=2, lr=2e-5, queries_per_step=8, group=4, grad_ckpt=True, select=False):
-    """Cross-encoder (BERT from `init` + linear head on [CLS]).  Every query is shown with its gold item and group-1 hard
+def ce_select(ckpt):
+    """Whether the cross-encoder in `ckpt` was trained with sentence selection (stored by train_ce)."""
+    path = Path(ckpt) / "ce_config.json"
+    if not path.exists():
+        raise SystemExit(f"{path} not found.  It is written by train_ce; for a checkpoint trained without it, create the file by hand "
+                         f'(content {{"select": true}} or {{"select": false}}, the setting the cross-encoder was trained with).')
+    return bool(json.loads(path.read_text())["select"])
+
+
+def train_ce(d, init, out, negs, epochs=2, lr=2e-5, queries_per_step=8, group=4, grad_ckpt=True, select=True):
+    """Cross-encoder (encoder from `init` + linear head on the first token).  Every query is shown with its gold item and group-1 hard
     negatives drawn from negs[query]; a softmax over these `group` scores is trained to pick the gold item (listwise loss)."""
     out = Path(out)
     if (out / "head.pt").exists():
@@ -219,6 +228,7 @@ def train_ce(d, init, out, negs, epochs=2, lr=2e-5, queries_per_step=8, group=4,
     enc.save_pretrained(out)
     tok.save_pretrained(out)
     torch.save(head.state_dict(), out / "head.pt")
+    (out / "ce_config.json").write_text(json.dumps({"select": select}))
     log(f"saved cross-encoder: {out} ({time.time() - t0:.0f}s)")
 
 
@@ -226,9 +236,9 @@ def train_ce(d, init, out, negs, epochs=2, lr=2e-5, queries_per_step=8, group=4,
 class CEScorer:
     """Scores (query, candidate item) pairs with a trained cross-encoder."""
 
-    def __init__(self, ckpt, docs, select=False):
-        self.select = select
-        self.stats = item_stats(docs) if select else None
+    def __init__(self, ckpt, docs):
+        self.select = ce_select(ckpt)                    # the setting the cross-encoder was trained with
+        self.stats = item_stats(docs) if self.select else None
         self.device = get_device()
         self.tok = AutoTokenizer.from_pretrained(str(ckpt))
         self.enc = AutoModel.from_pretrained(str(ckpt)).to(self.device).eval()

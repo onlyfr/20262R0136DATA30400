@@ -2,7 +2,7 @@
   BASIC - the plain formula (k1 = 1.5);  TUNED - stop words removed, a query term weight of 1 + log(tf) instead of the raw
   count tf, and k1 = 2.  The idf and the length normalisation (b = 0.75) of the document side are the same in both.
 `python main.py <stage> --bm25 basic|tuned` selects one (default: tuned).  Each change, and a further variant (an extra
-query-side idf factor), can be switched through the constructor arguments; test/official/bm25_ablation.py measures them."""
+query-side idf factor), can be switched through the constructor arguments (the report lists their measured effects)."""
 import re
 
 import numpy as np

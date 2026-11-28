@@ -1,12 +1,9 @@
-"""BERT side of the pipeline: shared text packing and the domain-adaptive MLM.
+"""Bi-encoder side of the pipeline: shared text packing, the domain-adaptive MLM, the bi-encoder and the hybrid first stage.
 
-Backbone: the pipeline was built and first measured with bert-base-uncased; `BASE` below is now FacebookAI/roberta-base.
-Differences from BERT that matter in this file:
+Backbone: FacebookAI/roberta-large (`BASE` below).  What matters about RoBERTa in this file:
   - Special tokens are <s> (tok.cls_token_id), </s> (tok.sep_token_id), <mask> and <pad>.  The code reads them from the tokenizer,
-    so "[CLS] r1 [SEP] r2 [SEP] ..." in the docstrings below is <s> r1 </s> r2 </s> ... for RoBERTa.
-  - The tokenizer is a case-sensitive byte-level BPE (vocabulary 50,265); bert-base-uncased lower-cases and uses WordPiece
-    (vocabulary 30,522).  The same text can therefore take a different number of tokens, so QUERY_LEN / DOC_LEN cover slightly
-    different amounts of text.
+    so "[CLS] r1 [SEP] r2 [SEP] ..." in the docstrings below means <s> r1 </s> r2 </s> ... .
+  - The tokenizer is a case-sensitive byte-level BPE (vocabulary 50,265); QUERY_LEN / DOC_LEN count BPE tokens.
   - RoBERTa was pre-trained without next-sentence prediction and has a single token type, so no token_type_ids are used anywhere.
 """
 import hashlib
@@ -21,7 +18,6 @@ from transformers import AutoModel, AutoModelForMaskedLM, AutoTokenizer, get_lin
 from src.bm25 import query_text
 from src.common import SEED, log, topk_indices, zrow
 
-# BASE = "bert-base-uncased"    # the original backbone (c10); not compatible with the checkpoints trained from RoBERTa
 BASE = "FacebookAI/roberta-large"
 QUERY_LEN = 512        # token budget of the 5 concatenated reviews
 DOC_LEN = 256          # token budget of an item text
@@ -75,7 +71,7 @@ def encode_docs(tok, texts, max_len=DOC_LEN):
 
 # ------------------------------------------------------------------ domain-adaptive MLM
 def mask_tokens(ids, mask, special_ids, vocab_size, mask_id, rng, prob=0.15):
-    """BERT masking: 15% of the real tokens are selected; of those 80% -> [MASK], 10% -> random token, 10% unchanged.
+    """Masked-LM masking: 15% of the real tokens are selected; of those 80% -> [MASK], 10% -> random token, 10% unchanged.
     Returns (masked ids, labels) with label -100 at positions that are not predicted."""
     ids = ids.copy()
     labels = np.full_like(ids, -100)
@@ -89,9 +85,10 @@ def mask_tokens(ids, mask, special_ids, vocab_size, mask_id, rng, prob=0.15):
 
 
 def train_mlm(d, out, epochs=2, lr=5e-5, batch=32, grad_ckpt=True):
-    """Continue BERT's masked-LM pre-training on the provided text only (no labels, no external data).
+    """Continue the masked-LM pre-training of the backbone on the provided text only (no labels, no external data).
     Corpus: reviews of the fit queries and of the test queries, each as one 5-review concatenation (review order shuffled
-    every time), plus all 50k item texts.  Validation reviews are never used.  Saves the encoder to `out`."""
+    every time), plus all 50k item texts.  Validation reviews are never used.  The test reviews are unlabeled text; no test label and no
+    comparison between test queries is involved.  Saves the encoder to `out`."""
     out = Path(out)
     if (out / "model.safetensors").exists():
         log(f"{out} already exists, skipping MLM (delete it to retrain)")
@@ -192,7 +189,7 @@ def leaf_batches(fit, leaves, rng, batch=32, per_leaf=8):
 
 
 def train_dense(d, init, out, epochs=2, lr=2e-5, batch=32, temp=0.05, grad_ckpt=True, per_leaf=8):
-    """Bi-encoder: query = the 5 concatenated reviews, doc = the gold item's text, one shared BERT (started from `init`).
+    """Bi-encoder: query = the 5 concatenated reviews, doc = the gold item's text, one shared encoder (started from `init`).
     InfoNCE with in-batch negatives: every other item in the batch is a negative for a query.  The batches are built by
     `leaf_batches`: groups of `per_leaf` queries from one product category, so the in-batch negatives are mostly items of
     the same or sibling categories (hard negatives), not random items that any model separates trivially.  All gold item ids

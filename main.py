@@ -113,11 +113,11 @@ def stage_ce(args):
         init = mlm_checkpoint(args)                      # check before the slow negative mining
         negs = mine_negatives(dense, d, args.ce_pool)
         train_ce(d, init, ckpt, negs, epochs=args.ce_epochs, lr=args.ce_lr, queries_per_step=args.ce_queries,
-                 group=args.ce_group, grad_ckpt=not args.no_grad_ckpt, select=args.select)
+                 group=args.ce_group, grad_ckpt=not args.no_grad_ckpt, select=not args.no_select)
     val = d["val"]
     rev_lists, gold = [d["tr_rev"][i] for i in val], d["tr_gold"][val]
     cands, hybrid_scores = HybridRetriever(dense, BM25(d["docs"], **PRESETS[args.bm25]), w=args.w).search(rev_lists, args.K)
-    ce_scores = CEScorer(ckpt, d["docs"], select=args.select).score(cands, rev_lists)
+    ce_scores = CEScorer(ckpt, d["docs"]).score(cands, rev_lists)
     save_runs(work, val_qid=np.array(d["tr_qid"])[val], val_gold=gold, cands=cands, hybrid_scores=hybrid_scores, ce_scores=ce_scores)
     for name, top in (("hybrid (first stage)", cands),
                       ("CE only", reorder(cands, ce_scores)),
@@ -126,13 +126,14 @@ def stage_ce(args):
     log(f"candidate ceiling: R@{args.K} {100 * recall(cands, gold, args.K):.2f}  (no reranking can exceed it)")
 
 
-def cached_ce_scores(work, ckpt, docs, cands, rev_lists, select=False):
+def cached_ce_scores(work, ckpt, docs, cands, rev_lists):
     """Test-set cross-encoder scores (the slow part), cached in <work>/ce_scores_test.npz.
     Reused only if the checkpoint files, the test reviews, and the candidate ids *and their order* are all identical."""
     import hashlib
     import json
     from src.dense import md5_file
-    from src.rerank import CEScorer
+    from src.rerank import CEScorer, ce_select
+    select = ce_select(ckpt)
     key = hashlib.md5(json.dumps([md5_file(ckpt / "model.safetensors"), md5_file(ckpt / "head.pt"),
                                   hashlib.md5(json.dumps(rev_lists).encode()).hexdigest()] + (["select"] if select else [])).encode()).hexdigest()
     path = work / "ce_scores_test.npz"
@@ -141,7 +142,7 @@ def cached_ce_scores(work, ckpt, docs, cands, rev_lists, select=False):
         if str(z["key"]) == key and z["cands"].shape == cands.shape and (z["cands"] == cands).all():
             log(f"loaded cross-encoder scores from {path}")
             return z["scores"]
-    scores = CEScorer(ckpt, docs, select=select).score(cands, rev_lists)
+    scores = CEScorer(ckpt, docs).score(cands, rev_lists)
     path.parent.mkdir(parents=True, exist_ok=True)
     np.savez(path, key=key, cands=cands, scores=scores)
     return scores
@@ -156,7 +157,7 @@ def stage_predict(args):
     hybrid = HybridRetriever(DenseRetriever(models_dir(args) / "ckpt_dense", d["docs"]), BM25(d["docs"], **PRESETS[args.bm25]), w=args.w)
     cands, hybrid_scores = hybrid.search(rev_lists, args.K)
     log(f"first stage done for {len(rev_lists)} test queries, scoring {cands.size} (query, item) pairs with the cross-encoder")
-    ce_scores = cached_ce_scores(work, models_dir(args) / "ckpt_ce", d["docs"], cands, rev_lists, args.select)
+    ce_scores = cached_ce_scores(work, models_dir(args) / "ckpt_ce", d["docs"], cands, rev_lists)
     write_submission(work / "submission.csv", d["te_qid"], d["item_ids"], reorder(cands, fuse(ce_scores, hybrid_scores, args.lam)))
 
 
@@ -179,23 +180,23 @@ def main():
     p.add_argument("--models", default="", help="folder with ckpt_mlm / ckpt_dense / ckpt_ce to read (and train into); default: --work")
     p.add_argument("--no_grad_ckpt", action="store_true", help="faster but needs more GPU memory")
     p.add_argument("--mlm_epochs", type=int, default=2)
-    p.add_argument("--mlm_lr", type=float, default=5e-5)
+    p.add_argument("--mlm_lr", type=float, default=2e-5)
     p.add_argument("--mlm_batch", type=int, default=32)
     p.add_argument("--init", default="", help="dense and ce: checkpoint to start from (default <models>/ckpt_mlm)")
     p.add_argument("--dense_epochs", type=int, default=2)
-    p.add_argument("--dense_lr", type=float, default=2e-5)
+    p.add_argument("--dense_lr", type=float, default=1e-5)
     p.add_argument("--dense_batch", type=int, default=32)
     p.add_argument("--temp", type=float, default=0.05, help="InfoNCE temperature")
     p.add_argument("--bm25", choices=sorted(PRESETS), default="tuned", help="BM25 setting: basic (plain formula) or tuned (stop words removed, 1 + log tf query weights, k1=2)")
     p.add_argument("--w", type=float, default=0.85, help="hybrid: weight of the dense score (BM25 gets 1 - w)")
     p.add_argument("--ce_epochs", type=int, default=2)
-    p.add_argument("--ce_lr", type=float, default=2e-5)
+    p.add_argument("--ce_lr", type=float, default=1e-5)
     p.add_argument("--ce_queries", type=int, default=8, help="CE: queries per training step")
     p.add_argument("--ce_group", type=int, default=4, help="CE: items per query in the listwise loss (1 gold + group-1 negatives)")
     p.add_argument("--ce_pool", type=int, default=30, help="CE: negatives are drawn from the bi-encoder's top-<pool> (gold removed)")
-    p.add_argument("--select", action="store_true", help="CE: choose the review sentences per candidate item instead of the first tokens of every review "
-                   "(use it for training and for inference of the same cross-encoder)")
-    p.add_argument("--K", type=int, default=45, help="candidates passed to the cross-encoder")
+    p.add_argument("--no_select", action="store_true", help="CE training only (ablation): keep the first tokens of every review instead of choosing "
+                   "the review sentences per candidate item.  Inference follows the setting stored with the checkpoint (ce_config.json)")
+    p.add_argument("--K", type=int, default=35, help="candidates passed to the cross-encoder")
     p.add_argument("--lam", type=float, default=0.7, help="fusion: weight of the cross-encoder score (first stage gets 1 - lam)")
     args = p.parse_args()
     seed_everything()
