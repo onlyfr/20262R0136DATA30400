@@ -7,6 +7,7 @@ Backbone: FacebookAI/roberta-large (`BASE` below).  What matters about RoBERTa i
   - RoBERTa was pre-trained without next-sentence prediction and has a single token type, so no token_type_ids are used anywhere.
 """
 import hashlib
+import json
 import time
 from pathlib import Path
 
@@ -41,16 +42,31 @@ def md5_file(path):
 
 
 # ------------------------------------------------------------------ text packing
-def concat_reviews(tok, rev_list, max_len=QUERY_LEN):
+def water_fill(lens, budget):
+    """Token cap per review: the shortest reviews keep all their tokens, the others share what is left equally."""
+    caps, left = [0] * len(lens), max(budget, 0)
+    for r, i in enumerate(np.argsort(lens, kind="stable")):
+        caps[i] = min(lens[i], left // (len(lens) - r))
+        left -= caps[i]
+    return caps
+
+
+def concat_reviews(tok, rev_list, max_len=QUERY_LEN, fill=False):
     """[CLS] r1 [SEP] r2 [SEP] ... for every query (a list of reviews).
-    Every non-empty review gets an equal share of the max_len token budget, so one long review cannot push the others out.
+    fill=False: every non-empty review gets an equal share of the max_len token budget, so one long review cannot push the others out.
+    fill=True : water-fill -- short reviews keep all their tokens and the budget they leave unused goes to the longer reviews.
     Returns padded (input_ids, attention_mask) as int64 numpy arrays.
     (RoBERTa: <s> r1 </s> r2 </s> ...; the special tokens come from the tokenizer.)"""
     seqs = []
     for reviews in rev_list:
         rs = [r for r in reviews if r] or [""]
-        budget = max(8, (max_len - 1) // len(rs) - 1)
-        pieces = tok(rs, add_special_tokens=False, truncation=True, max_length=budget)["input_ids"]
+        if fill:
+            pieces = tok(rs, add_special_tokens=False, truncation=True, max_length=max_len)["input_ids"]
+            caps = water_fill([len(p) for p in pieces], max_len - 1 - len(rs))
+            pieces = [p[:c] for p, c in zip(pieces, caps)]
+        else:
+            budget = max(8, (max_len - 1) // len(rs) - 1)
+            pieces = tok(rs, add_special_tokens=False, truncation=True, max_length=budget)["input_ids"]
         ids = [tok.cls_token_id]
         for p in pieces:
             ids += p + [tok.sep_token_id]
@@ -157,8 +173,8 @@ def embed(model, ids, mask):
     return F.normalize((h.float() * m).sum(1) / m.sum(1).clamp(min=1e-9), dim=-1)
 
 
-def embed_queries(model, tok, rev_lists, device):
-    ids, mask = concat_reviews(tok, rev_lists)
+def embed_queries(model, tok, rev_lists, device, fill=False):
+    ids, mask = concat_reviews(tok, rev_lists, fill=fill)
     return embed(model, torch.as_tensor(ids, device=device), torch.as_tensor(mask, device=device))
 
 
@@ -223,7 +239,7 @@ def train_dense(d, init, out, epochs=2, lr=2e-5, batch=32, temp=0.05, grad_ckpt=
         model.train()
         running, n = 0.0, 0
         for step, idx in enumerate(plan):
-            q = embed_queries(model, tok, [d["tr_rev"][i] for i in idx], device)
+            q = embed_queries(model, tok, [d["tr_rev"][i] for i in idx], device, fill=True)      # same packing as inference
             v = embed_docs(model, tok, [d["docs"][j] for j in d["tr_gold"][idx]], device)
             loss = F.cross_entropy(q @ v.T / temp, torch.arange(len(idx), device=device))      # query i should pick item i
             opt.zero_grad(set_to_none=True)
@@ -252,6 +268,8 @@ class DenseRetriever:
         self.device = get_device()
         self.tok = AutoTokenizer.from_pretrained(str(ckpt))
         self.model = AutoModel.from_pretrained(str(ckpt)).to(self.device).eval()
+        cfg = Path(ckpt) / "dense_config.json"      # {"waterfill": true}: pack the query with water-fill (see concat_reviews); absent = equal shares
+        self.fill = bool(json.loads(cfg.read_text()).get("waterfill", False)) if cfg.exists() else False
         h = hashlib.md5(md5_file(Path(ckpt) / "model.safetensors").encode())
         h.update(str(DOC_LEN).encode())
         for t in docs:
@@ -274,7 +292,7 @@ class DenseRetriever:
         return out
 
     def query_vectors(self, rev_lists, batch=64):
-        return self._encode(rev_lists, embed_queries, batch)
+        return self._encode(rev_lists, lambda m, t, x, dev: embed_queries(m, t, x, dev, fill=self.fill), batch)
 
     def scores(self, rev_lists):
         """Cosine similarities, shape (len(rev_lists), n_items)."""

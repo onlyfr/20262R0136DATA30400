@@ -27,7 +27,7 @@ import torch.nn.functional as F
 from transformers import AutoModel, AutoTokenizer, get_linear_schedule_with_warmup
 
 from src.common import SEED, log, zrow
-from src.dense import autocast, get_device
+from src.dense import autocast, get_device, water_fill
 
 QUERY_LEN = 320        # token budget of the reviews block: [CLS], the reviews and their [SEP]s
 DOC_LEN = 191          # token budget of the item; with its [SEP] a pair is at most 512 tokens (RoBERTa's limit)
@@ -39,15 +39,6 @@ def tokenize_all(tok, texts, max_len, chunk=2000):
     for s in range(0, len(texts), chunk):
         ids += tok(list(texts[s: s + chunk]), add_special_tokens=False, truncation=True, max_length=max_len)["input_ids"]
     return ids
-
-
-def water_fill(lens, budget):
-    """Token cap per review: the shortest reviews keep all their tokens, the others share what is left equally."""
-    caps, left = [0] * len(lens), max(budget, 0)
-    for r, i in enumerate(np.argsort(lens, kind="stable")):
-        caps[i] = min(lens[i], left // (len(lens) - r))
-        left -= caps[i]
-    return caps
 
 
 SENT_SPLIT, WORD = re.compile(r"(?<=[.!?])(?=\s)"), re.compile(r"[a-z0-9]+")

@@ -74,6 +74,9 @@ def stage_dense(args):
     init = mlm_checkpoint(args) if not (ckpt / "model.safetensors").exists() else ""      # only needed for training
     train_dense(d, init, ckpt, epochs=args.dense_epochs, lr=args.dense_lr, batch=args.dense_batch, temp=args.temp,
                 grad_ckpt=not args.no_grad_ckpt)
+    # Training and inference pack the 5 reviews with water-fill (see concat_reviews).  DenseRetriever reads the choice from the checkpoint
+    # (a checkpoint without this file is read with equal shares), so every later stage and `predict` use it without a flag.
+    (ckpt / "dense_config.json").write_text('{"waterfill": true}')
     val = d["val"]
     top = DenseRetriever(ckpt, d["docs"]).search([d["tr_rev"][i] for i in val], 100)
     gold = d["tr_gold"][val]
@@ -128,7 +131,8 @@ def stage_ce(args):
 
 def cached_ce_scores(work, ckpt, docs, cands, rev_lists):
     """Test-set cross-encoder scores (the slow part), cached in <work>/ce_scores_test.npz.
-    Reused only if the checkpoint files, the test reviews, and the candidate ids *and their order* are all identical."""
+    The cache is valid for the same checkpoint files and test reviews.  A query whose candidate ids *and their order* are unchanged
+    keeps its cached scores; only the other queries are scored again (a pair's score does not depend on the other candidates)."""
     import hashlib
     import json
     from src.dense import md5_file
@@ -137,14 +141,17 @@ def cached_ce_scores(work, ckpt, docs, cands, rev_lists):
     key = hashlib.md5(json.dumps([md5_file(ckpt / "model.safetensors"), md5_file(ckpt / "head.pt"),
                                   hashlib.md5(json.dumps(rev_lists).encode()).hexdigest()] + (["select"] if select else [])).encode()).hexdigest()
     path = work / "ce_scores_test.npz"
+    scores, todo = np.zeros(cands.shape, dtype=np.float32), np.arange(len(cands))
     if path.exists():
         z = np.load(path)
-        if str(z["key"]) == key and z["cands"].shape == cands.shape and (z["cands"] == cands).all():
-            log(f"loaded cross-encoder scores from {path}")
-            return z["scores"]
-    scores = CEScorer(ckpt, docs).score(cands, rev_lists)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    np.savez(path, key=key, cands=cands, scores=scores)
+        if str(z["key"]) == key and z["cands"].shape == cands.shape:
+            same = (z["cands"] == cands).all(1)
+            scores[same], todo = z["scores"][same], np.flatnonzero(~same)
+            log(f"cross-encoder scores from {path}: {same.sum()} queries reused, {len(todo)} to score")
+    if len(todo):
+        scores[todo] = CEScorer(ckpt, docs).score(cands[todo], [rev_lists[i] for i in todo])
+        path.parent.mkdir(parents=True, exist_ok=True)
+        np.savez(path, key=key, cands=cands, scores=scores)
     return scores
 
 
