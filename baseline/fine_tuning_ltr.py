@@ -1,10 +1,4 @@
-"""Baseline 3: fine-tuning with learning-to-rank.  Run from anywhere:  python baseline/fine_tuning_ltr.py
-
-bert-base-uncased as the bi-encoder of baseline 2 (same query / item packing, mean pooling, cosine), fine-tuned on the 18,000 fit
-queries with a listwise ranking loss: for every query of a batch the items of all queries in the batch are ranked, and a softmax
-over their scores is trained to put the query's own gold item first (cross-entropy over the batch = InfoNCE, temperature 0.05).
-Plain recipe: random batches of 32 queries, 2 epochs, lr 2e-5, no MLM adaptation, no hard-negative batches, no BM25.
-Prints Recall@k on the validation queries and writes baseline/outputs/fine_tuning_ltr/<STUDENT_ID>_final.csv for Kaggle."""
+"""Baseline 3: bert-base-uncased bi-encoder fine-tuned with a listwise ranking loss."""
 import sys
 from pathlib import Path
 
@@ -26,7 +20,6 @@ EPOCHS, BATCH, LR, TEMP = 2, 32, 2e-5, 0.05
 
 
 def train(d, out):
-    """Fine-tune on the fit queries and save the encoder to `out` (skipped when it already exists)."""
     out = Path(out)
     if (out / "model.safetensors").exists():
         log(f"{out} already exists, skipping training (delete it to retrain)")
@@ -49,7 +42,7 @@ def train(d, out):
             idx = order[step * BATCH: (step + 1) * BATCH]
             q = embed_queries(model, tok, [d["tr_rev"][fit[j]] for j in idx], device)
             v = embed_docs(model, tok, [d["docs"][gold[j]] for j in idx], device)
-            loss = F.cross_entropy(q @ v.T / TEMP, torch.arange(len(idx), device=device))     # query i ranks item i first
+            loss = F.cross_entropy(q @ v.T / TEMP, torch.arange(len(idx), device=device))
             opt.zero_grad(set_to_none=True)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -65,7 +58,7 @@ def train(d, out):
     log(f"saved {out}")
 
 
-def run(out_dir=HERE / "outputs" / "fine_tuning_ltr"):
+def run(out_dir=HERE.parent / "outputs_baseline" / "fine_tuning_ltr"):
     seed_everything()
     d = load_data()
     ckpt = Path(out_dir) / "ckpt"

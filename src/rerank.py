@@ -1,19 +1,9 @@
 """Cross-encoder reranker and score fusion.
 
-Backbone: RoBERTa-large (`BASE` in src/dense.py); the special tokens are read from the tokenizer.
-  - Input layout <s> review_1 </s> ... review_n </s> item </s>.  (RoBERTa's own pair format puts a double </s></s> between two
-    segments; it is not used here.)
-  - RoBERTa has a single token type (config.type_vocab_size == 1).  `pack_pairs` still builds token_type_ids (0 for the reviews,
-    1 for the item), but `logits` passes them to the encoder only when the model has more than one type.
-  - The classification head reads the hidden state of the first token (<s>).
-
-Reviews block of a pair (QUERY_LEN tokens):
-  - `select=False` (main.py --no_select, ablation): every review keeps the first tokens of its water-fill share (`pack_pairs`).
-  - `select=True` (default): a query whose reviews do not fit the block lets the sentences of all its reviews compete
-    for it, separately for every candidate item: highest IDF-weighted word overlap with the item (per token) first.  Queries that
-    fit are unchanged.  A cross-encoder must be used with the setting it was trained with: train_ce stores it in
-    <checkpoint>/ce_config.json and CEScorer reads it back, so inference needs no flag.
-"""
+Pair input: <s> reviews block </s> item </s>, at most 512 tokens; the head reads the first token.
+Reviews block (QUERY_LEN tokens): when the reviews do not fit, their sentences are chosen per candidate item by IDF-weighted
+word overlap (select, the default); otherwise each review keeps the start of its water-fill share.  train_ce saves the
+setting in <checkpoint>/ce_config.json and CEScorer reads it back."""
 import json
 import math
 import re
@@ -29,8 +19,9 @@ from transformers import AutoModel, AutoTokenizer, get_linear_schedule_with_warm
 from src.common import SEED, log, zrow
 from src.dense import autocast, get_device, water_fill
 
-QUERY_LEN = 320        # token budget of the reviews block: [CLS], the reviews and their [SEP]s
-DOC_LEN = 191          # token budget of the item; with its [SEP] a pair is at most 512 tokens (RoBERTa's limit)
+QUERY_LEN = 320                      # token budget of the reviews block: [CLS], the reviews and their [SEP]s
+DOC_LEN = 512 - QUERY_LEN - 1        # = 191: the rest of RoBERTa's 512, minus the item's closing </s>
+SENT_SPLIT, WORD = re.compile(r"(?<=[.!?])(?=\s)"), re.compile(r"[a-z0-9]+")        # sentence boundaries, words (sentence selection)
 
 
 # ------------------------------------------------------------------ input
@@ -41,9 +32,6 @@ def tokenize_all(tok, texts, max_len, chunk=2000):
     return ids
 
 
-SENT_SPLIT, WORD = re.compile(r"(?<=[.!?])(?=\s)"), re.compile(r"[a-z0-9]+")
-
-
 def item_stats(docs):
     """For sentence selection: the word set of every item, the IDF of every catalog word and the IDF of an unseen word."""
     words = [set(WORD.findall(t.lower())) for t in docs]
@@ -52,9 +40,8 @@ def item_stats(docs):
 
 
 def review_blocks(tok, rev_lists, stats=None):
-    """Per query: (needs_selection, token lists of its non-empty reviews, sentences of every review or None).
-    A query needs selection when the water-fill caps cut a review.  Sentences (token ids, [(word, idf)]) are only prepared when
-    `stats` (from item_stats) is given, i.e. for select=True; without it every block is just the review tokens."""
+    """Per query: (needs_selection, token lists of its reviews, their sentences or None).  Sentences are prepared
+    only when `stats` is given (select=True)."""
     flat = tokenize_all(tok, [r for revs in rev_lists for r in revs], QUERY_LEN)
     kept_q, pos = [], 0
     for revs in rev_lists:
@@ -88,10 +75,8 @@ def review_blocks(tok, rev_lists, stats=None):
 
 
 def reviews_for(block, item_words=None):
-    """Token lists of the reviews of one (query, item) pair; `item_words` (word set of the item) is needed for blocks that
-    need selection.  The sentences are ranked by IDF-weighted overlap with the item per token (ties: reading order), taken
-    while they fit the block, the best one that no longer fits is cut to the remaining space; the chosen sentences go back to
-    their review in reading order."""
+    """Review token lists for one (query, item) pair.  A block that needs selection keeps the sentences with the
+    highest IDF-weighted overlap with the item per token (the last one cut to fit), in reading order."""
     cut, toks, sents = block
     if not cut:
         return toks
@@ -114,10 +99,8 @@ def reviews_for(block, item_words=None):
 
 
 def pack_pairs(tok, pairs):
-    """[CLS] review_1 [SEP] ... review_n [SEP] item [SEP] for every (review token lists, item token list) pair.
-    The reviews share the QUERY_LEN budget by water-filling (a short review leaves its unused share to the longer ones);
-    token types are 0 for the reviews and 1 for the item.
-    Returns padded (input_ids, attention_mask, token_type_ids) as int64 numpy arrays."""
+    """[CLS] review_1 [SEP] ... review_n [SEP] item [SEP] per pair, reviews water-filled into QUERY_LEN; token types 0
+    (reviews) / 1 (item).  Returns padded int64 (input_ids, attention_mask, token_type_ids)."""
     seqs, types = [], []
     for revs, doc in pairs:
         caps = water_fill([len(r) for r in revs], QUERY_LEN - 1 - len(revs))
@@ -166,9 +149,9 @@ def ce_select(ckpt):
     return bool(json.loads(path.read_text())["select"])
 
 
-def train_ce(d, init, out, negs, epochs=2, lr=2e-5, queries_per_step=8, group=4, grad_ckpt=True, select=True):
-    """Cross-encoder (encoder from `init` + linear head on the first token).  Every query is shown with its gold item and group-1 hard
-    negatives drawn from negs[query]; a softmax over these `group` scores is trained to pick the gold item (listwise loss)."""
+def train_ce(d, init, out, negs, epochs=2, lr=1e-5, queries_per_step=8, group=4, grad_ckpt=True, select=True):
+    """Cross-encoder (encoder from `init` + linear head on the first token): listwise softmax over the gold item and
+    group-1 hard negatives drawn from negs[query]."""
     out = Path(out)
     if (out / "head.pt").exists():
         log(f"{out} already exists, skipping CE training (delete it to retrain)")
@@ -183,7 +166,10 @@ def train_ce(d, init, out, negs, epochs=2, lr=2e-5, queries_per_step=8, group=4,
     docs = tokenize_all(tok, d["docs"], DOC_LEN)
     stats = item_stats(d["docs"]) if select else None
     blocks = review_blocks(tok, [d["tr_rev"][i] for i in fit], stats)
-    log(f"CE reviews block: {'sentence selection for ' + str(sum(b[0] for b in blocks)) + ' of ' + str(len(blocks)) + ' queries' if select else 'first tokens of every review'}")
+    if select:
+        log(f"CE reviews block: sentence selection for {sum(b[0] for b in blocks)} of {len(blocks)} queries")
+    else:
+        log("CE reviews block: first tokens of every review")
     rng = np.random.RandomState(SEED)
     params = list(enc.parameters()) + list(head.parameters())
     opt = torch.optim.AdamW(params, lr=lr, weight_decay=0.01)

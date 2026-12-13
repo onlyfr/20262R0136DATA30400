@@ -1,8 +1,10 @@
 """DATA304 final project: which product are these reviews about?
 
-    python main.py <stage>
+    python main.py <stage> [options]
 
-Each commit adds one stage to STAGES.
+Stages: data, bm25, hybrid (checks) | mlm -> dense -> ce (training, each followed by a validation report) |
+predict (test submission) | all (mlm, dense, ce, predict; a training stage is skipped when its checkpoint exists).
+With the released weights in outputs/, `python main.py predict` (run_all.sh) writes outputs/submission.csv.
 """
 import argparse
 import random
@@ -74,9 +76,6 @@ def stage_dense(args):
     init = mlm_checkpoint(args) if not (ckpt / "model.safetensors").exists() else ""      # only needed for training
     train_dense(d, init, ckpt, epochs=args.dense_epochs, lr=args.dense_lr, batch=args.dense_batch, temp=args.temp,
                 grad_ckpt=not args.no_grad_ckpt)
-    # Training and inference pack the 5 reviews with water-fill (see concat_reviews).  DenseRetriever reads the choice from the checkpoint
-    # (a checkpoint without this file is read with equal shares), so every later stage and `predict` use it without a flag.
-    (ckpt / "dense_config.json").write_text('{"waterfill": true}')
     val = d["val"]
     top = DenseRetriever(ckpt, d["docs"]).search([d["tr_rev"][i] for i in val], 100)
     gold = d["tr_gold"][val]
@@ -194,15 +193,15 @@ def main():
     p.add_argument("--dense_lr", type=float, default=1e-5)
     p.add_argument("--dense_batch", type=int, default=32)
     p.add_argument("--temp", type=float, default=0.05, help="InfoNCE temperature")
-    p.add_argument("--bm25", choices=sorted(PRESETS), default="tuned", help="BM25 setting: basic (plain formula) or tuned (stop words removed, 1 + log tf query weights, k1=2)")
+    p.add_argument("--bm25", choices=sorted(PRESETS), default="tuned", help="BM25 setting (see src/bm25.py)")
     p.add_argument("--w", type=float, default=0.85, help="hybrid: weight of the dense score (BM25 gets 1 - w)")
     p.add_argument("--ce_epochs", type=int, default=2)
     p.add_argument("--ce_lr", type=float, default=1e-5)
     p.add_argument("--ce_queries", type=int, default=8, help="CE: queries per training step")
     p.add_argument("--ce_group", type=int, default=4, help="CE: items per query in the listwise loss (1 gold + group-1 negatives)")
     p.add_argument("--ce_pool", type=int, default=30, help="CE: negatives are drawn from the bi-encoder's top-<pool> (gold removed)")
-    p.add_argument("--no_select", action="store_true", help="CE training only (ablation): keep the first tokens of every review instead of choosing "
-                   "the review sentences per candidate item.  Inference follows the setting stored with the checkpoint (ce_config.json)")
+    p.add_argument("--no_select", action="store_true",
+                   help="CE training ablation: no sentence selection (inference follows ckpt_ce/ce_config.json)")
     p.add_argument("--K", type=int, default=35, help="candidates passed to the cross-encoder")
     p.add_argument("--lam", type=float, default=0.7, help="fusion: weight of the cross-encoder score (first stage gets 1 - lam)")
     args = p.parse_args()

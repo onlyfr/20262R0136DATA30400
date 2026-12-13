@@ -1,8 +1,7 @@
-"""Okapi BM25 over the item texts, in two named settings (the reasons for the tuned one are given in the report):
-  BASIC - the plain formula (k1 = 1.5);  TUNED - stop words removed, a query term weight of 1 + log(tf) instead of the raw
-  count tf, and k1 = 2.  The idf and the length normalisation (b = 0.75) of the document side are the same in both.
-`python main.py <stage> --bm25 basic|tuned` selects one (default: tuned).  Each change, and a further variant (an extra
-query-side idf factor), can be switched through the constructor arguments (the report lists their measured effects)."""
+"""Okapi BM25 over the item texts, in two settings:
+    BASIC  k1 = 1.5, raw query term counts
+    TUNED  stop words removed, query term weight 1 + log tf, k1 = 2 (default)
+Both use b = 0.75 and the same document-side idf."""
 import re
 
 import numpy as np
@@ -15,7 +14,7 @@ _TOKEN = re.compile(r"[a-z0-9]+")
 
 
 def tokenize(text, stop=True):
-    """Lower-case alphanumeric tokens without stop words; nothing is stemmed."""
+    """Lower-case alphanumeric tokens, stop words removed when `stop`; nothing is stemmed."""
     tokens = _TOKEN.findall(text.lower())
     return [t for t in tokens if t not in ENGLISH_STOP_WORDS] if stop else tokens
 

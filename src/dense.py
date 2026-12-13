@@ -1,11 +1,7 @@
-"""Bi-encoder side of the pipeline: shared text packing, the domain-adaptive MLM, the bi-encoder and the hybrid first stage.
+"""Bi-encoder side: query packing, domain-adaptive MLM, bi-encoder training and the hybrid first stage.
 
-Backbone: FacebookAI/roberta-large (`BASE` below).  What matters about RoBERTa in this file:
-  - Special tokens are <s> (tok.cls_token_id), </s> (tok.sep_token_id), <mask> and <pad>.  The code reads them from the tokenizer,
-    so "[CLS] r1 [SEP] r2 [SEP] ..." in the docstrings below means <s> r1 </s> r2 </s> ... .
-  - The tokenizer is a case-sensitive byte-level BPE (vocabulary 50,265); QUERY_LEN / DOC_LEN count BPE tokens.
-  - RoBERTa was pre-trained without next-sentence prediction and has a single token type, so no token_type_ids are used anywhere.
-"""
+Backbone: FacebookAI/roberta-large.  Special tokens are read from the tokenizer, so [CLS] / [SEP] below stand for <s> / </s>.
+Token budgets count BPE tokens; RoBERTa has one token type, so no token_type_ids are used."""
 import hashlib
 import json
 import time
@@ -52,11 +48,8 @@ def water_fill(lens, budget):
 
 
 def concat_reviews(tok, rev_list, max_len=QUERY_LEN, fill=False):
-    """[CLS] r1 [SEP] r2 [SEP] ... for every query (a list of reviews).
-    fill=False: every non-empty review gets an equal share of the max_len token budget, so one long review cannot push the others out.
-    fill=True : water-fill -- short reviews keep all their tokens and the budget they leave unused goes to the longer reviews.
-    Returns padded (input_ids, attention_mask) as int64 numpy arrays.
-    (RoBERTa: <s> r1 </s> r2 </s> ...; the special tokens come from the tokenizer.)"""
+    """[CLS] r1 [SEP] r2 [SEP] ... for every query, as padded int64 (input_ids, attention_mask).
+    fill=False: every review gets an equal share of max_len.  fill=True: water-fill (see water_fill)."""
     seqs = []
     for reviews in rev_list:
         rs = [r for r in reviews if r] or [""]
@@ -101,10 +94,9 @@ def mask_tokens(ids, mask, special_ids, vocab_size, mask_id, rng, prob=0.15):
 
 
 def train_mlm(d, out, epochs=2, lr=5e-5, batch=32, grad_ckpt=True):
-    """Continue the masked-LM pre-training of the backbone on the provided text only (no labels, no external data).
-    Corpus: reviews of the fit queries and of the test queries, each as one 5-review concatenation (review order shuffled
-    every time), plus all 50k item texts.  Validation reviews are never used.  The test reviews are unlabeled text; no test label and no
-    comparison between test queries is involved.  Saves the encoder to `out`."""
+    """Continue masked-LM pre-training on the task text only: fit and test reviews (5-review concatenations, order
+    shuffled) and the 50k item texts.  No labels; test reviews are unlabeled text; validation reviews are never used.
+    Saves the encoder to `out`."""
     out = Path(out)
     if (out / "model.safetensors").exists():
         log(f"{out} already exists, skipping MLM (delete it to retrain)")
@@ -184,13 +176,8 @@ def embed_docs(model, tok, texts, device):
 
 
 def leaf_batches(fit, leaves, rng, batch=32, per_leaf=8):
-    """One epoch of batches in which most in-batch negatives are siblings (items of the same product category).
-
-    A "leaf" is the last node of a query's category path (e.g. "Kitchen & Dining > ... > Cups, Mugs, & Saucers"; the whole
-    path string identifies it).  Procedure: shuffle the fit queries, collect them per leaf, cut every leaf's list into
-    chunks of exactly `per_leaf` queries (a leaf's last, smaller remainder is dropped for this epoch), shuffle all chunks and
-    put `batch // per_leaf` chunks into a batch.  So a batch = batch/per_leaf leaves x per_leaf queries (32 = 4 x 8),
-    all chunk combinations random.  The dropped queries differ from epoch to epoch.  Returns (batches, stats)."""
+    """One epoch of batches of `batch // per_leaf` category leaves x `per_leaf` queries (32 = 4 x 8), so most in-batch
+    negatives come from the same leaf.  A leaf's remainder (< per_leaf queries) is dropped for that epoch.  Returns (batches, stats)."""
     chunks_per_batch = batch // per_leaf
     by_leaf = {}
     for i in rng.permutation(fit):
@@ -204,13 +191,9 @@ def leaf_batches(fit, leaves, rng, batch=32, per_leaf=8):
     return batches, stats
 
 
-def train_dense(d, init, out, epochs=2, lr=2e-5, batch=32, temp=0.05, grad_ckpt=True, per_leaf=8):
-    """Bi-encoder: query = the 5 concatenated reviews, doc = the gold item's text, one shared encoder (started from `init`).
-    InfoNCE with in-batch negatives: every other item in the batch is a negative for a query.  The batches are built by
-    `leaf_batches`: groups of `per_leaf` queries from one product category, so the in-batch negatives are mostly items of
-    the same or sibling categories (hard negatives), not random items that any model separates trivially.  All gold item ids
-    are distinct, so no item appears twice in a batch; near-identical products listed under different ids can still act as
-    (unavoidable) false negatives.  Category paths are used only here, to form training batches (test queries have none)."""
+def train_dense(d, init, out, epochs=2, lr=1e-5, batch=32, temp=0.05, grad_ckpt=True, per_leaf=8):
+    """Bi-encoder (one shared encoder, started from `init`): InfoNCE over in-batch negatives, batches from `leaf_batches`.
+    Category paths are used only to build these batches."""
     out = Path(out)
     if (out / "model.safetensors").exists():
         log(f"{out} already exists, skipping training (delete it to retrain)")
@@ -256,19 +239,19 @@ def train_dense(d, init, out, epochs=2, lr=2e-5, batch=32, temp=0.05, grad_ckpt=
     out.mkdir(parents=True, exist_ok=True)
     model.save_pretrained(out)
     tok.save_pretrained(out)
+    (out / "dense_config.json").write_text('{"waterfill": true}')      # read by DenseRetriever: pack queries as in training
     log(f"saved bi-encoder: {out} ({time.time() - t0:.0f}s)")
 
 
 class DenseRetriever:
-    """A trained bi-encoder with the 50k item vectors precomputed.  The vectors are cached in the checkpoint folder under a name
-    that contains a fingerprint of the weights, the item texts (and their order) and the token limit, so a changed model or
-    changed data can never pick up an old cache."""
+    """A trained bi-encoder with the 50k item vectors precomputed, cached in the checkpoint folder under a name that
+    fingerprints the weights, the item texts and the token limit."""
 
     def __init__(self, ckpt, docs, batch=256):
         self.device = get_device()
         self.tok = AutoTokenizer.from_pretrained(str(ckpt))
         self.model = AutoModel.from_pretrained(str(ckpt)).to(self.device).eval()
-        cfg = Path(ckpt) / "dense_config.json"      # {"waterfill": true}: pack the query with water-fill (see concat_reviews); absent = equal shares
+        cfg = Path(ckpt) / "dense_config.json"      # {"waterfill": true}; absent = equal shares
         self.fill = bool(json.loads(cfg.read_text()).get("waterfill", False)) if cfg.exists() else False
         h = hashlib.md5(md5_file(Path(ckpt) / "model.safetensors").encode())
         h.update(str(DOC_LEN).encode())
@@ -304,9 +287,7 @@ class DenseRetriever:
 
 # ------------------------------------------------------------------ hybrid first stage
 class HybridRetriever:
-    """First stage: dense cosine and BM25 are each z-scored per query over the whole 50k pool, then mixed:
-        score = w * z(dense) + (1 - w) * z(BM25)
-    z-scoring puts the two very differently scaled scores on one scale before they are added."""
+    """First stage: score = w * z(dense) + (1 - w) * z(BM25), each z-scored per query over the 50k pool."""
 
     def __init__(self, dense, bm25, w=0.85):
         self.dense, self.bm25, self.w = dense, bm25, w

@@ -1,4 +1,4 @@
-"""Shared basics: constants, data loading / cleaning / split."""
+"""Shared constants, data loading and cleaning, the fit/val split, ranking helpers and the submission writer."""
 import csv
 import html
 import json
@@ -93,8 +93,7 @@ def recall(top, gold, k):
 
 # ------------------------------------------------------------------ per-query validation results
 def save_runs(work, **arrays):
-    """Merge arrays into <work>/val_runs.npz (query ids, gold, rankings, scores of the validation queries), so that two
-    runs can later be compared query by query (paired) instead of only through their averages."""
+    """Merge arrays into <work>/val_runs.npz (per-query validation results, for paired comparisons between runs)."""
     path = Path(work) / "val_runs.npz"
     runs = dict(np.load(path)) if path.exists() else {}
     runs.update(arrays)
