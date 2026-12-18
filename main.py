@@ -2,7 +2,8 @@
 
 Run python main.py all to train and predict, reusing existing checkpoints.
 The mlm stage adapts the language model. The dense stage trains the bi-encoder.
-The ce stage trains the cross-encoder and metadata encoder, then calibrates metadata scores.
+The ce stage trains the cross-encoder and runs the metadata stage.
+Use meta to train and calibrate metadata alone on hybrid retrieval scores.
 Run python main.py predict to write submission.csv under --work (default outputs/)."""
 import argparse
 import random
@@ -101,11 +102,34 @@ def stage_hybrid(args):
         log(f"{name:14s} " + " | ".join(f"R@{k} {100 * recall(top, gold, k):.2f}" for k in (1, 10, 50, 100)))
 
 
+def validation_pool(args, d, dense):
+    """Retrieve one hybrid pool for calibration and optional CE evaluation."""
+    from src.dense import HybridRetriever
+    from src.metadata import POOL_SIZE
+    reviews = [d["tr_rev"][i] for i in d["val"]]
+    hybrid = HybridRetriever(dense, BM25(d["docs"], **PRESETS[args.bm25]), w=args.w)
+    log(f"Retrieving hybrid top {POOL_SIZE} for {len(reviews)} validation queries")
+    cands, scores = hybrid.search(reviews, POOL_SIZE)
+    return reviews, cands, scores
+
+
+def stage_meta(args):
+    """Train the review set encoder and calibrate it without loading the cross-encoder."""
+    from src.dense import DenseRetriever
+    from src.metadata import train_metadata
+    d = load_data()
+    dense = DenseRetriever(models_dir(args) / "ckpt_dense", d["docs"])
+    _, cands, scores = validation_pool(args, d, dense)
+    train_metadata(d, models_dir(args) / "ckpt_meta", cands, scores)
+
+
 def stage_ce(args):
-    """Train the cross-encoder on dense negatives and report recall before metadata correction.
-    Then train the metadata encoder and use the validation rankings for calibration."""
-    from src.dense import DenseRetriever, HybridRetriever
+    """Evaluate the cross-encoder before metadata selection, then calibrate on the full hybrid pool."""
+    from src.dense import DenseRetriever
+    from src.metadata import POOL_SIZE, train_metadata
     from src.rerank import CEScorer, fuse, mine_negatives, reorder, train_ce
+    if not 0 < args.K <= POOL_SIZE:
+        raise ValueError(f"K must be between 1 and {POOL_SIZE}")
     d, work = load_data(), Path(args.work)
     dense = DenseRetriever(models_dir(args) / "ckpt_dense", d["docs"])
     ckpt = models_dir(args) / "ckpt_ce"
@@ -115,8 +139,9 @@ def stage_ce(args):
         train_ce(d, init, ckpt, negs, epochs=args.ce_epochs, lr=args.ce_lr, queries_per_step=args.ce_queries,
                  group=args.ce_group, grad_ckpt=not args.no_grad_ckpt, select=not args.no_select)
     val = d["val"]
-    rev_lists, gold = [d["tr_rev"][i] for i in val], d["tr_gold"][val]
-    cands, hybrid_scores = HybridRetriever(dense, BM25(d["docs"], **PRESETS[args.bm25]), w=args.w).search(rev_lists, args.K)
+    gold = d["tr_gold"][val]
+    rev_lists, pool, pool_scores = validation_pool(args, d, dense)
+    cands, hybrid_scores = pool[:, :args.K], pool_scores[:, :args.K]
     ce_scores = CEScorer(ckpt, d["docs"]).score(cands, rev_lists)
     save_runs(work, val_qid=np.array(d["tr_qid"])[val], val_gold=gold, cands=cands, hybrid_scores=hybrid_scores, ce_scores=ce_scores)
     for name, top in (("hybrid (first stage)", cands),
@@ -124,8 +149,7 @@ def stage_ce(args):
                       (f"fusion lam={args.lam}", reorder(cands, fuse(ce_scores, hybrid_scores, args.lam)))):
         log(f"{name:22s} " + " | ".join(f"R@{k} {100 * recall(top, gold, k):.2f}" for k in (1, 10)))
     log(f"Hybrid candidate recall before metadata selection: R@{args.K} {100 * recall(cands, gold, args.K):.2f}")
-    from src.metadata import train_metadata
-    train_metadata(d, models_dir(args) / "ckpt_meta", cands, ce_scores, hybrid_scores, args.lam)
+    train_metadata(d, models_dir(args) / "ckpt_meta", pool, pool_scores)
 
 
 def cached_ce_scores(work, ckpt, docs, cands, rev_lists):
@@ -156,17 +180,18 @@ def cached_ce_scores(work, ckpt, docs, cands, rev_lists):
 def stage_predict(args):
     """Retrieve 100 products, select a shortlist with metadata and rerank it with the cross-encoder."""
     from src.dense import DenseRetriever, HybridRetriever
-    from src.metadata import POOL_SIZE, select_candidates
+    from src.metadata import POOL_SIZE, load_config, select_candidates
     for name in ("config.json", "encoder.pt"):
         path = models_dir(args) / "ckpt_meta" / name
         if not path.is_file():
-            raise SystemExit(f"Missing {path}. Restore ckpt_meta or run the ce stage first.")
+            raise SystemExit(f"Missing {path}. Restore ckpt_meta or run the meta stage first.")
+    load_config(models_dir(args) / "ckpt_meta")
     d, work = load_data(), Path(args.work)
     rev_lists = d["te_rev"]
     hybrid = HybridRetriever(DenseRetriever(models_dir(args) / "ckpt_dense", d["docs"]), BM25(d["docs"], **PRESETS[args.bm25]), w=args.w)
     cands, hybrid_scores = hybrid.search(rev_lists, POOL_SIZE)
     cands, hybrid_scores, delta = select_candidates(
-        d, models_dir(args) / "ckpt_meta", cands, hybrid_scores, args.K, args.lam
+        d, models_dir(args) / "ckpt_meta", cands, hybrid_scores, args.K
     )
     log(f"Metadata selection complete for {len(rev_lists)} test queries ({cands.size} pairs before CE cache lookup)")
     ce_scores = cached_ce_scores(work, models_dir(args) / "ckpt_ce", d["docs"], cands, rev_lists)
@@ -192,7 +217,7 @@ def stage_all(args):
 
 
 STAGES = {"data": stage_data, "bm25": stage_bm25, "mlm": stage_mlm, "dense": stage_dense, "hybrid": stage_hybrid, "ce": stage_ce,
-          "predict": stage_predict, "all": stage_all}
+          "meta": stage_meta, "predict": stage_predict, "all": stage_all}
 
 
 def main():

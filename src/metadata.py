@@ -128,8 +128,8 @@ def fit(x, f, y, prior=0.4):
         raise RuntimeError("Adam calibration did not converge")
     a = coef.detach().numpy()
     if not np.isfinite(a).all() or a[0] <= 0:
-        raise ValueError("Expected a positive fusion coefficient")
-    # Positive rescaling preserves the ranking and makes the fusion coefficient one.
+        raise ValueError("Expected a positive hybrid coefficient")
+    # Positive rescaling preserves the ranking and makes the hybrid coefficient one.
     return a[1:] / a[0]
 
 
@@ -151,9 +151,22 @@ def similarity(q, p, idx):
     return out
 
 
-def train_metadata(d, ckpt, cands, ce, hybrid, lam, *, encoder_path=None):
-    """Standardize features on the training split and calibrate against validation rankings."""
+def load_config(ckpt):
+    """Reject calibration weights fitted on a different score or candidate pool."""
+    config = json.loads((ckpt / "config.json").read_text(encoding="utf8"))
+    if config.get("calibration") != "hybrid" or config.get("pool_size") != POOL_SIZE:
+        raise ValueError(f"Expected hybrid top-{POOL_SIZE} calibration. Move {ckpt} aside and run the meta stage.")
+    if len(config["mean"]) != 5 or len(config["std"]) != 5:
+        raise ValueError("Expected a five-feature metadata checkpoint with review length")
+    return config
+
+
+def train_metadata(d, ckpt, cands, hybrid, *, encoder_path=None):
+    """Fit the metadata adjustment against the standardized hybrid pool before reranking."""
+    if cands.shape != hybrid.shape or cands.shape != (len(d["val"]), POOL_SIZE):
+        raise ValueError("Expected the complete hybrid validation pool")
     if (ckpt / "config.json").exists():
+        load_config(ckpt)
         load_encoder(ckpt / "encoder.pt")
         log(f"Reusing metadata checkpoint at {ckpt}. Skipping encoder training and calibration.")
         return
@@ -169,7 +182,7 @@ def train_metadata(d, ckpt, cands, ce, hybrid, lam, *, encoder_path=None):
             net = train(data[d["fit"]], SEED)
         else:
             net = load_encoder(encoder_path)
-        scores = lam * zrow(ce) + (1 - lam) * zrow(hybrid)
+        scores = zrow(hybrid)
         weights = []
         # Average calibration weights over ten random splits of five reviews into groups of three and two.
         with torch.no_grad():
@@ -181,22 +194,16 @@ def train_metadata(d, ckpt, cands, ce, hybrid, lam, *, encoder_path=None):
         ckpt.mkdir(parents=True, exist_ok=True)
         torch.save(net.state_dict(), ckpt / "encoder.pt")
         config = dict(mean=mu.tolist(), std=sd.tolist(), weights=np.mean(weights, 0).tolist(),
-                      k=cands.shape[1], lam=lam, calibration_optimizer="Adam")
+                      calibration="hybrid", pool_size=POOL_SIZE, calibration_optimizer="Adam")
         (ckpt / "config.json").write_text(json.dumps(config, indent=2), encoding="utf8")
         log("metadata calibration", config["weights"])
 
 
 @torch.inference_mode()
-def metadata_delta(d, ckpt, cands, lam, *, shortlist_k=None):
+def metadata_delta(d, ckpt, cands):
     """Average cosine similarity over 100 pairs of review subsets.
     Each pair contains three test reviews and two labeled reviews for the candidate."""
-    config = json.loads((ckpt / "config.json").read_text(encoding="utf8"))
-    # Calibration K refers to the CE shortlist, even when scoring the wider pool.
-    k = cands.shape[1] if shortlist_k is None else shortlist_k
-    if config["k"] != k or config["lam"] != lam:
-        raise ValueError("Metadata calibration requires matching K and lam")
-    if len(config["mean"]) != 5 or len(config["std"]) != 5:
-        raise ValueError("Expected a five-feature metadata checkpoint with review length")
+    config = load_config(ckpt)
     net = load_encoder(ckpt / "encoder.pt")
 
     def embed(name, count, reviews):
@@ -210,16 +217,15 @@ def metadata_delta(d, ckpt, cands, lam, *, shortlist_k=None):
         p = embed("train_gold.json", 2, d["tr_rev"])
         idx = profile_index(d)[cands]
         bias, scale = config["weights"]
-        # Products without a training profile keep their original fusion score.
+        # Products without a training profile receive no adjustment during selection or final ranking.
         return bias * (idx >= 0) + scale * similarity(q, p, idx)
 
 
-def select_candidates(d, ckpt, cands, hybrid, k, lam):
-    """Scale the metadata adjustment by the standard deviation of the first k hybrid scores."""
+def select_candidates(d, ckpt, cands, hybrid, k):
+    """Rank the full hybrid pool on the same scale used for calibration."""
     if cands.shape != hybrid.shape or cands.shape[1] != POOL_SIZE or not 0 < k <= POOL_SIZE:
         raise ValueError("Invalid hybrid pool or shortlist size")
-    delta = metadata_delta(d, ckpt, cands, lam, shortlist_k=k)
-    scale = hybrid[:, :k].std(1, keepdims=True) + 1e-9
-    order = (-(hybrid + scale * delta)).argsort(1, kind="stable")[:, :k]
+    delta = metadata_delta(d, ckpt, cands)
+    order = (-(zrow(hybrid) + delta)).argsort(1, kind="stable")[:, :k]
     # Retain raw hybrid scores so final fusion adds the metadata term only once.
     return tuple(np.take_along_axis(x, order, axis=1) for x in (cands, hybrid, delta))
