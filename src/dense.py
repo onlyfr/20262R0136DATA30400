@@ -1,7 +1,4 @@
-"""Bi-encoder side: query packing, domain-adaptive MLM, bi-encoder training and the hybrid first stage.
-
-Backbone: FacebookAI/roberta-large.  Special tokens are read from the tokenizer, so [CLS] / [SEP] below stand for <s> / </s>.
-Token budgets count BPE tokens; RoBERTa has one token type, so no token_type_ids are used."""
+"""Train a shared RoBERTa encoder and combine dense retrieval with BM25."""
 import hashlib
 import json
 import time
@@ -28,7 +25,7 @@ def autocast(device):
     return torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=device.type == "cuda")
 
 
-# ------------------------------------------------------------------ helpers
+# helpers
 def md5_file(path):
     h = hashlib.md5()
     with open(path, "rb") as f:
@@ -37,9 +34,9 @@ def md5_file(path):
     return h.hexdigest()
 
 
-# ------------------------------------------------------------------ text packing
+# text packing
 def water_fill(lens, budget):
-    """Token cap per review: the shortest reviews keep all their tokens, the others share what is left equally."""
+    """Divide the budget among reviews and redistribute unused tokens from shorter reviews."""
     caps, left = [0] * len(lens), max(budget, 0)
     for r, i in enumerate(np.argsort(lens, kind="stable")):
         caps[i] = min(lens[i], left // (len(lens) - r))
@@ -48,8 +45,7 @@ def water_fill(lens, budget):
 
 
 def concat_reviews(tok, rev_list, max_len=QUERY_LEN, fill=False):
-    """[CLS] r1 [SEP] r2 [SEP] ... for every query, as padded int64 (input_ids, attention_mask).
-    fill=False: every review gets an equal share of max_len.  fill=True: water-fill (see water_fill)."""
+    """Pack reviews with separators and pad the batch. Enable fill to redistribute unused space."""
     seqs = []
     for reviews in rev_list:
         rs = [r for r in reviews if r] or [""]
@@ -78,10 +74,11 @@ def encode_docs(tok, texts, max_len=DOC_LEN):
     return enc["input_ids"].astype(np.int64), enc["attention_mask"].astype(np.int64)
 
 
-# ------------------------------------------------------------------ domain-adaptive MLM
+# domain-adaptive MLM
 def mask_tokens(ids, mask, special_ids, vocab_size, mask_id, rng, prob=0.15):
-    """Masked-LM masking: 15% of the real tokens are selected; of those 80% -> [MASK], 10% -> random token, 10% unchanged.
-    Returns (masked ids, labels) with label -100 at positions that are not predicted."""
+    """Select eligible tokens for prediction with probability prob.
+    Mask 80% of selected tokens, replace 10% at random and leave 10% unchanged.
+    The loss ignores positions labeled -100."""
     ids = ids.copy()
     labels = np.full_like(ids, -100)
     chosen = (mask == 1) & ~np.isin(ids, special_ids) & (rng.rand(*ids.shape) < prob)
@@ -94,12 +91,11 @@ def mask_tokens(ids, mask, special_ids, vocab_size, mask_id, rng, prob=0.15):
 
 
 def train_mlm(d, out, epochs=2, lr=5e-5, batch=32, grad_ckpt=True):
-    """Continue masked-LM pre-training on the task text only: fit and test reviews (5-review concatenations, order
-    shuffled) and the 50k item texts.  No labels; test reviews are unlabeled text; validation reviews are never used.
-    Saves the encoder to `out`."""
+    """Adapt the encoder using catalog text, training-split reviews and unlabeled test reviews.
+    Shuffle reviews within each query and exclude validation queries."""
     out = Path(out)
     if (out / "model.safetensors").exists():
-        log(f"{out} already exists, skipping MLM (delete it to retrain)")
+        log(f"Reusing MLM checkpoint at {out}. Skipping MLM training.")
         return
     device = get_device()
     tok = AutoTokenizer.from_pretrained(BASE)
@@ -114,7 +110,7 @@ def train_mlm(d, out, epochs=2, lr=5e-5, batch=32, grad_ckpt=True):
     special = np.array(tok.all_special_ids)
 
     def epoch_plan():
-        """One epoch = every review sequence once (batches of `batch`) and every item once (batches of 2*batch), shuffled together."""
+        """Interleave query and product batches so each example appears once per epoch."""
         q = [("q", b) for b in np.array_split(rng.permutation(len(queries)), len(queries) // batch)]
         i = [("d", b) for b in np.array_split(rng.permutation(len(docs)), len(docs) // (2 * batch))]
         plan = q + i
@@ -151,14 +147,15 @@ def train_mlm(d, out, epochs=2, lr=5e-5, batch=32, grad_ckpt=True):
                 running, n = 0.0, 0
 
     out.mkdir(parents=True, exist_ok=True)
-    model.base_model.save_pretrained(out)          # encoder only; the MLM head is not needed afterwards
+    # Downstream models only need the encoder.
+    model.base_model.save_pretrained(out)
     tok.save_pretrained(out)
     log(f"saved MLM-adapted encoder: {out}")
 
 
-# ------------------------------------------------------------------ bi-encoder
+# bi-encoder
 def embed(model, ids, mask):
-    """Mean-pooled last hidden layer, L2-normalised.  ids / mask: tensors on the model's device."""
+    """Average non-padding token representations and normalize each vector."""
     with autocast(ids.device):
         h = model(input_ids=ids, attention_mask=mask).last_hidden_state
     m = mask.unsqueeze(-1).float()
@@ -176,8 +173,10 @@ def embed_docs(model, tok, texts, device):
 
 
 def leaf_batches(fit, leaves, rng, batch=32, per_leaf=8):
-    """One epoch of batches of `batch // per_leaf` category leaves x `per_leaf` queries (32 = 4 x 8), so most in-batch
-    negatives come from the same leaf.  A leaf's remainder (< per_leaf queries) is dropped for that epoch.  Returns (batches, stats)."""
+    """Group products by their most specific category to supply similar in-batch negatives.
+    Shuffle leftover examples into extra batches and retain the final partial batch."""
+    if not 0 < per_leaf <= batch or batch % per_leaf:
+        raise ValueError("Batch size must be a positive multiple of per_leaf")
     chunks_per_batch = batch // per_leaf
     by_leaf = {}
     for i in rng.permutation(fit):
@@ -186,21 +185,40 @@ def leaf_batches(fit, leaves, rng, batch=32, per_leaf=8):
     order = rng.permutation(len(chunks))
     batches = [np.concatenate([chunks[j] for j in order[s: s + chunks_per_batch]])
                for s in range(0, len(order) - chunks_per_batch + 1, chunks_per_batch)]
-    stats = dict(leaves=len(by_leaf), batches=len(batches), used=len(batches) * batch, dropped=len(fit) - len(batches) * batch,
+    # Copy the RNG state so leftover sampling cannot change next epoch's leaf groups.
+    extra_rng = np.random.RandomState(SEED)
+    extra_rng.set_state(rng.get_state())
+    leaf_count = len(batches)
+    used = np.concatenate(batches) if batches else np.empty(0, dtype=np.int64)
+    remaining = extra_rng.permutation(np.setdiff1d(fit, used))
+    full, tail = divmod(len(remaining), batch)
+    if full:
+        slots = set(extra_rng.choice(leaf_count + full, full, replace=False))
+        leaf_iter = iter(batches)
+        extras = iter(remaining[:full * batch].reshape(full, batch))
+        batches = [next(extras) if i in slots else next(leaf_iter) for i in range(leaf_count + full)]
+    if tail:
+        batches.append(remaining[-tail:])
+    stats = dict(batches=len(batches), leaf_batches=leaf_count, extra=len(remaining),
+                 used=sum(map(len, batches)), dropped=0, leaves=len(by_leaf),
                  distinct_leaves=float(np.mean([len({leaves[i] for i in b}) for b in batches])))
     return batches, stats
 
 
+def load_dense_encoder(init):
+    log(f"Dense initialization: {init}")
+    return AutoTokenizer.from_pretrained(init), AutoModel.from_pretrained(init)
+
+
 def train_dense(d, init, out, epochs=2, lr=1e-5, batch=32, temp=0.05, grad_ckpt=True, per_leaf=8):
-    """Bi-encoder (one shared encoder, started from `init`): InfoNCE over in-batch negatives, batches from `leaf_batches`.
-    Category paths are used only to build these batches."""
+    """Train with in-batch contrastive loss. Category paths determine only the batch composition."""
     out = Path(out)
     if (out / "model.safetensors").exists():
-        log(f"{out} already exists, skipping training (delete it to retrain)")
+        log(f"Reusing dense checkpoint at {out}. Skipping dense training.")
         return
     device = get_device()
-    tok = AutoTokenizer.from_pretrained(init)
-    model = AutoModel.from_pretrained(init).to(device)
+    tok, model = load_dense_encoder(init)
+    model = model.to(device)
     if grad_ckpt:
         model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     rng = np.random.RandomState(SEED)
@@ -209,9 +227,8 @@ def train_dense(d, init, out, epochs=2, lr=1e-5, batch=32, temp=0.05, grad_ckpt=
     for epoch in range(epochs):
         plan, st = leaf_batches(d["fit"], d["tr_cat"], rng, batch, per_leaf)
         plans.append(plan)
-        log(f"epoch {epoch + 1} batches: {st['batches']} x {batch} = {batch // per_leaf} leaves x {per_leaf} queries | "
-            f"{st['leaves']} leaves in fit | {st['distinct_leaves']:.2f} distinct leaves per batch (mean) | "
-            f"used {st['used']} of {len(d['fit'])} fit queries, dropped {st['dropped']} (leaf remainders, unfilled last batch)")
+        log(f"Dense epoch {epoch + 1}: {len(plan)} batches | {st['leaf_batches']} leaf batches | "
+            f"{st['extra']} leftover queries | used {st['used']}/{len(d['fit'])} | last batch {len(plan[-1])}")
     total = sum(len(p) for p in plans)
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.01)
     sched = get_linear_schedule_with_warmup(opt, int(0.1 * total), total)
@@ -222,9 +239,9 @@ def train_dense(d, init, out, epochs=2, lr=1e-5, batch=32, temp=0.05, grad_ckpt=
         model.train()
         running, n = 0.0, 0
         for step, idx in enumerate(plan):
-            q = embed_queries(model, tok, [d["tr_rev"][i] for i in idx], device, fill=True)      # same packing as inference
+            q = embed_queries(model, tok, [d["tr_rev"][i] for i in idx], device, fill=True)
             v = embed_docs(model, tok, [d["docs"][j] for j in d["tr_gold"][idx]], device)
-            loss = F.cross_entropy(q @ v.T / temp, torch.arange(len(idx), device=device))      # query i should pick item i
+            loss = F.cross_entropy(q @ v.T / temp, torch.arange(len(idx), device=device))      # Matching pairs lie on the diagonal.
             opt.zero_grad(set_to_none=True)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -239,19 +256,18 @@ def train_dense(d, init, out, epochs=2, lr=1e-5, batch=32, temp=0.05, grad_ckpt=
     out.mkdir(parents=True, exist_ok=True)
     model.save_pretrained(out)
     tok.save_pretrained(out)
-    (out / "dense_config.json").write_text('{"waterfill": true}')      # read by DenseRetriever: pack queries as in training
+    (out / "dense_config.json").write_text('{"waterfill": true}')      # Reuse the training token allocation at inference.
     log(f"saved bi-encoder: {out} ({time.time() - t0:.0f}s)")
 
 
 class DenseRetriever:
-    """A trained bi-encoder with the 50k item vectors precomputed, cached in the checkpoint folder under a name that
-    fingerprints the weights, the item texts and the token limit."""
+    """Cache item embeddings by model weights, product text and token limit."""
 
     def __init__(self, ckpt, docs, batch=256):
         self.device = get_device()
         self.tok = AutoTokenizer.from_pretrained(str(ckpt))
         self.model = AutoModel.from_pretrained(str(ckpt)).to(self.device).eval()
-        cfg = Path(ckpt) / "dense_config.json"      # {"waterfill": true}; absent = equal shares
+        cfg = Path(ckpt) / "dense_config.json"
         self.fill = bool(json.loads(cfg.read_text()).get("waterfill", False)) if cfg.exists() else False
         h = hashlib.md5(md5_file(Path(ckpt) / "model.safetensors").encode())
         h.update(str(DOC_LEN).encode())
@@ -267,7 +283,8 @@ class DenseRetriever:
 
     @torch.no_grad()
     def _encode(self, items, embed_fn, batch):
-        order = np.argsort([-len(x if isinstance(x, str) else " ".join(x)) for x in items], kind="stable")       # long first: less padding
+        # Batch similar lengths together to reduce padding.
+        order = np.argsort([-len(x if isinstance(x, str) else " ".join(x)) for x in items], kind="stable")
         out = np.zeros((len(items), self.model.config.hidden_size), dtype=np.float32)
         for s in range(0, len(items), batch):
             idx = order[s: s + batch]
@@ -285,15 +302,15 @@ class DenseRetriever:
         return np.vstack([topk_indices(self.scores(rev_lists[s: s + chunk]), k) for s in range(0, len(rev_lists), chunk)])
 
 
-# ------------------------------------------------------------------ hybrid first stage
+# hybrid first stage
 class HybridRetriever:
-    """First stage: score = w * z(dense) + (1 - w) * z(BM25), each z-scored per query over the 50k pool."""
+    """Combine dense and BM25 scores after standardizing each over the catalog for each query."""
 
     def __init__(self, dense, bm25, w=0.85):
         self.dense, self.bm25, self.w = dense, bm25, w
 
     def parts(self, rev_lists):
-        """Raw dense and BM25 score matrices (len(rev_lists), n_items)."""
+        """Return dense and BM25 scores with one row per query."""
         return self.dense.scores(rev_lists), self.bm25.scores([query_text(r) for r in rev_lists])
 
     @staticmethod
@@ -301,7 +318,7 @@ class HybridRetriever:
         return w * zrow(dense_scores) + (1 - w) * zrow(bm25_scores)
 
     def search(self, rev_lists, k, chunk=500):
-        """Top-k candidates per query by the mixed score: (item indices, their mixed scores), both (len(rev_lists), k), best first."""
+        """Return product indices and hybrid scores in descending score order."""
         cands, scores = [], []
         for s in range(0, len(rev_lists), chunk):
             mixed = self.mix(*self.parts(rev_lists[s: s + chunk]), self.w)

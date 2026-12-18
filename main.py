@@ -1,11 +1,9 @@
-"""DATA304 final project: which product are these reviews about?
+"""Rank catalog products for each review group.
 
-    python main.py <stage> [options]
-
-Stages: data, bm25, hybrid (checks) | mlm -> dense -> ce (training, each followed by a validation report) |
-predict (test submission) | all (mlm, dense, ce, predict; a training stage is skipped when its checkpoint exists).
-With the released weights in outputs/, `python main.py predict` (run_all.sh) writes outputs/submission.csv.
-"""
+Run python main.py all to train and predict, reusing existing checkpoints.
+The mlm stage adapts the language model. The dense stage trains the bi-encoder.
+The ce stage trains the cross-encoder and metadata encoder, then calibrates metadata scores.
+Run python main.py predict to write submission.csv under --work (default outputs/)."""
 import argparse
 import random
 from pathlib import Path
@@ -28,7 +26,7 @@ def seed_everything(seed=SEED):
 
 
 def stage_data(args):
-    """Sanity check of the data pipeline."""
+    """Report dataset sizes and show an example review with its product."""
     d = load_data()
     log(f"catalog {len(d['docs'])} | train {len(d['tr_rev'])} (fit {len(d['fit'])}, val {len(d['val'])}) | test {len(d['te_rev'])}")
     log("example review:", d["tr_rev"][0][0][:200])
@@ -36,7 +34,7 @@ def stage_data(args):
 
 
 def stage_bm25(args):
-    """BM25 alone on the validation queries (full 50k pool)."""
+    """Evaluate BM25 against the full catalog."""
     d = load_data()
     bm25 = BM25(d["docs"], **PRESETS[args.bm25])
     val = d["val"]
@@ -46,20 +44,19 @@ def stage_bm25(args):
 
 
 def stage_mlm(args):
-    """Domain-adaptive MLM -> <models>/ckpt_mlm."""
-    from src.dense import train_mlm      # imported here so the CPU-only stages above do not need torch
+    """Adapt the language model to reviews and product text with masked language modeling (MLM)."""
+    from src.dense import train_mlm
     train_mlm(load_data(), models_dir(args) / "ckpt_mlm", epochs=args.mlm_epochs, lr=args.mlm_lr, batch=args.mlm_batch,
               grad_ckpt=not args.no_grad_ckpt)
 
 
 def models_dir(args):
-    """Folder holding ckpt_mlm / ckpt_dense / ckpt_ce: --models, else --work.  Results (val_runs.npz, test scores,
-    submission.csv) always go to --work, so one set of trained models can be evaluated under several settings."""
+    """Use --models for checkpoints when supplied, otherwise use --work."""
     return Path(args.models or args.work)
 
 
 def mlm_checkpoint(args):
-    """Starting point of the bi-encoder / cross-encoder: --init, else <models>/ckpt_mlm.  Stops early with a clear message."""
+    """Use the supplied initial weights or the domain-adapted language model."""
     path = Path(args.init) if args.init else models_dir(args) / "ckpt_mlm"
     if not (path / "config.json").exists():
         raise SystemExit(f"MLM checkpoint not found: {path}\n"
@@ -69,11 +66,11 @@ def mlm_checkpoint(args):
 
 
 def stage_dense(args):
-    """Bi-encoder training (from the MLM checkpoint) -> <models>/ckpt_dense, then dense-only retrieval on val."""
+    """Train the bi-encoder and measure validation recall."""
     from src.dense import DenseRetriever, train_dense
     d = load_data()
     ckpt = models_dir(args) / "ckpt_dense"
-    init = mlm_checkpoint(args) if not (ckpt / "model.safetensors").exists() else ""      # only needed for training
+    init = mlm_checkpoint(args) if not (ckpt / "model.safetensors").exists() else ""
     train_dense(d, init, ckpt, epochs=args.dense_epochs, lr=args.dense_lr, batch=args.dense_batch, temp=args.temp,
                 grad_ckpt=not args.no_grad_ckpt)
     val = d["val"]
@@ -84,7 +81,7 @@ def stage_dense(args):
 
 
 def stage_hybrid(args):
-    """First stage on val: BM25 only, dense only and dense+BM25 mixes (z-scored); candidate recall at several depths."""
+    """Compare dense retrieval, BM25 and mixtures of their standardized scores."""
     from src.dense import DenseRetriever, HybridRetriever
     d = load_data()
     hybrid = HybridRetriever(DenseRetriever(models_dir(args) / "ckpt_dense", d["docs"]), BM25(d["docs"], **PRESETS[args.bm25]), w=args.w)
@@ -92,27 +89,28 @@ def stage_hybrid(args):
     rev_lists, gold = [d["tr_rev"][i] for i in val], d["tr_gold"][val]
     weights = sorted({0.0, 0.5, 0.7, args.w, 1.0})
     tops = {w: [] for w in weights}
-    for s in range(0, len(rev_lists), 500):                    # score matrices once per chunk, every mix reuses them
+    # Reuse both score matrices for every mixture weight.
+    for s in range(0, len(rev_lists), 500):
         dense_s, bm25_s = hybrid.parts(rev_lists[s: s + 500])
         for w in weights:
             tops[w].append(topk_indices(hybrid.mix(dense_s, bm25_s, w), 100))
     save_runs(args.work, val_qid=np.array(d["tr_qid"])[val], val_gold=gold, hybrid_top=np.vstack(tops[args.w]))
     for w in weights:
         top = np.vstack(tops[w])
-        name = "BM25 only" if w == 0 else "dense only" if w == 1 else f"w={w}" + (" (default)" if w == args.w else "")
+        name = "BM25 only" if w == 0 else "dense only" if w == 1 else f"w={w}" + (" (configured)" if w == args.w else "")
         log(f"{name:14s} " + " | ".join(f"R@{k} {100 * recall(top, gold, k):.2f}" for k in (1, 10, 50, 100)))
 
 
 def stage_ce(args):
-    """Cross-encoder (trained from the MLM checkpoint on hard negatives of the bi-encoder) -> <models>/ckpt_ce, then the full
-    first stage + rerank + fusion pipeline on val."""
+    """Train the cross-encoder on dense negatives and report recall before metadata correction.
+    Then train the metadata encoder and use the validation rankings for calibration."""
     from src.dense import DenseRetriever, HybridRetriever
     from src.rerank import CEScorer, fuse, mine_negatives, reorder, train_ce
     d, work = load_data(), Path(args.work)
     dense = DenseRetriever(models_dir(args) / "ckpt_dense", d["docs"])
     ckpt = models_dir(args) / "ckpt_ce"
     if not (ckpt / "head.pt").exists():
-        init = mlm_checkpoint(args)                      # check before the slow negative mining
+        init = mlm_checkpoint(args)
         negs = mine_negatives(dense, d, args.ce_pool)
         train_ce(d, init, ckpt, negs, epochs=args.ce_epochs, lr=args.ce_lr, queries_per_step=args.ce_queries,
                  group=args.ce_group, grad_ckpt=not args.no_grad_ckpt, select=not args.no_select)
@@ -125,13 +123,14 @@ def stage_ce(args):
                       ("CE only", reorder(cands, ce_scores)),
                       (f"fusion lam={args.lam}", reorder(cands, fuse(ce_scores, hybrid_scores, args.lam)))):
         log(f"{name:22s} " + " | ".join(f"R@{k} {100 * recall(top, gold, k):.2f}" for k in (1, 10)))
-    log(f"candidate ceiling: R@{args.K} {100 * recall(cands, gold, args.K):.2f}  (no reranking can exceed it)")
+    log(f"Hybrid candidate recall before metadata selection: R@{args.K} {100 * recall(cands, gold, args.K):.2f}")
+    from src.metadata import train_metadata
+    train_metadata(d, models_dir(args) / "ckpt_meta", cands, ce_scores, hybrid_scores, args.lam)
 
 
 def cached_ce_scores(work, ckpt, docs, cands, rev_lists):
-    """Test-set cross-encoder scores (the slow part), cached in <work>/ce_scores_test.npz.
-    The cache is valid for the same checkpoint files and test reviews.  A query whose candidate ids *and their order* are unchanged
-    keeps its cached scores; only the other queries are scored again (a pair's score does not depend on the other candidates)."""
+    """Reuse cached scores for matching model weights, review text and sentence selection settings.
+    Rescore a query when its candidate IDs or their order change."""
     import hashlib
     import json
     from src.dense import md5_file
@@ -155,23 +154,40 @@ def cached_ce_scores(work, ckpt, docs, cands, rev_lists):
 
 
 def stage_predict(args):
-    """Test queries: hybrid top-K -> cross-encoder -> fusion -> top-10, written to <work>/submission.csv."""
+    """Retrieve 100 products, select a shortlist with metadata and rerank it with the cross-encoder."""
     from src.dense import DenseRetriever, HybridRetriever
-    from src.rerank import fuse, reorder
+    from src.metadata import POOL_SIZE, select_candidates
+    for name in ("config.json", "encoder.pt"):
+        path = models_dir(args) / "ckpt_meta" / name
+        if not path.is_file():
+            raise SystemExit(f"Missing {path}. Restore ckpt_meta or run the ce stage first.")
     d, work = load_data(), Path(args.work)
     rev_lists = d["te_rev"]
     hybrid = HybridRetriever(DenseRetriever(models_dir(args) / "ckpt_dense", d["docs"]), BM25(d["docs"], **PRESETS[args.bm25]), w=args.w)
-    cands, hybrid_scores = hybrid.search(rev_lists, args.K)
-    log(f"first stage done for {len(rev_lists)} test queries, scoring {cands.size} (query, item) pairs with the cross-encoder")
+    cands, hybrid_scores = hybrid.search(rev_lists, POOL_SIZE)
+    cands, hybrid_scores, delta = select_candidates(
+        d, models_dir(args) / "ckpt_meta", cands, hybrid_scores, args.K, args.lam
+    )
+    log(f"Metadata selection complete for {len(rev_lists)} test queries ({cands.size} pairs before CE cache lookup)")
     ce_scores = cached_ce_scores(work, models_dir(args) / "ckpt_ce", d["docs"], cands, rev_lists)
-    write_submission(work / "submission.csv", d["te_qid"], d["item_ids"], reorder(cands, fuse(ce_scores, hybrid_scores, args.lam)))
+    finish_prediction(args, d, cands, ce_scores, hybrid_scores, delta)
+
+
+def finish_prediction(args, d, cands, ce_scores, hybrid_scores, delta):
+    """Use original hybrid scores in fusion so metadata contributes once to the final score."""
+    from src.rerank import fuse, reorder
+    scores = fuse(ce_scores, hybrid_scores, args.lam)
+    scores = scores + delta
+    if not np.isfinite(scores).all():
+        raise ValueError("Non-finite prediction scores")
+    write_submission(Path(args.work) / "submission.csv", d["te_qid"], d["item_ids"], reorder(cands, scores))
 
 
 def stage_all(args):
-    """The whole pipeline from scratch (every training stage is skipped when its checkpoint already exists)."""
+    """Run the stages in order, reusing available checkpoints."""
     for stage in ("mlm", "dense", "ce", "predict"):
         log(f"===== {stage} =====")
-        seed_everything()          # same random state as running this stage on its own
+        seed_everything()  # Match the seed used when running this stage separately.
         STAGES[stage](args)
 
 
@@ -183,7 +199,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("stage", choices=STAGES)
     p.add_argument("--work", default=str(WORK_DIR), help="results are written here (and checkpoints, unless --models is given)")
-    p.add_argument("--models", default="", help="folder with ckpt_mlm / ckpt_dense / ckpt_ce to read (and train into); default: --work")
+    p.add_argument("--models", default="", help="checkpoint folder (mlm, dense, ce, meta); default: --work")
     p.add_argument("--no_grad_ckpt", action="store_true", help="faster but needs more GPU memory")
     p.add_argument("--mlm_epochs", type=int, default=2)
     p.add_argument("--mlm_lr", type=float, default=2e-5)
@@ -197,12 +213,12 @@ def main():
     p.add_argument("--w", type=float, default=0.85, help="hybrid: weight of the dense score (BM25 gets 1 - w)")
     p.add_argument("--ce_epochs", type=int, default=2)
     p.add_argument("--ce_lr", type=float, default=1e-5)
-    p.add_argument("--ce_queries", type=int, default=8, help="CE: queries per training step")
-    p.add_argument("--ce_group", type=int, default=4, help="CE: items per query in the listwise loss (1 gold + group-1 negatives)")
-    p.add_argument("--ce_pool", type=int, default=30, help="CE: negatives are drawn from the bi-encoder's top-<pool> (gold removed)")
+    p.add_argument("--ce_queries", type=int, default=5, help="CE: queries per training step")
+    p.add_argument("--ce_group", type=int, default=6, help="CE: items per query in the listwise loss (1 gold + group-1 negatives)")
+    p.add_argument("--ce_pool", type=int, default=45, help="CE: number of dense negatives after removing gold")
     p.add_argument("--no_select", action="store_true",
-                   help="CE training ablation: no sentence selection (inference follows ckpt_ce/ce_config.json)")
-    p.add_argument("--K", type=int, default=35, help="candidates passed to the cross-encoder")
+                   help="Disable sentence selection during training and save this setting for inference.")
+    p.add_argument("--K", type=int, default=45, help="candidates passed to the cross-encoder")
     p.add_argument("--lam", type=float, default=0.7, help="fusion: weight of the cross-encoder score (first stage gets 1 - lam)")
     args = p.parse_args()
     seed_everything()

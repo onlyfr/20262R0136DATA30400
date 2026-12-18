@@ -1,4 +1,4 @@
-"""Shared constants, data loading and cleaning, the fit/val split, ranking helpers and the submission writer."""
+"""Load data, measure recall and write submission files."""
 import csv
 import html
 import json
@@ -20,7 +20,7 @@ def log(*a):
     print(*a, flush=True)
 
 
-# ------------------------------------------------------------------ data
+# data
 _VIDEO = re.compile(r"\[\[VIDEOID:[^\]]*\]\]")
 _TAG = re.compile(r"<[^>]*>")
 _SPACE = re.compile(r"\s+")
@@ -37,7 +37,7 @@ def clean_text(s):
 
 
 def item_text(item):
-    """Item description used by every model: title + store + features + description."""
+    """Combine the product title, store, features and description for text retrieval."""
     parts = [clean_text(item.get(k)) for k in ("title", "store", "features", "description")]
     return " ".join(p for p in parts if p)
 
@@ -48,13 +48,10 @@ def _read_json(name):
 
 
 def load_data():
-    """Returns a dict:
-        item_ids, docs                     catalog (50k items) and their texts
-        tr_rev, tr_gold, tr_qid, tr_cat    train queries: 5 cleaned reviews, gold item index, query id, category path
-        te_rev, te_qid                     test queries
-        fit, val                           indices into the train queries; val = the last N_VAL of a
-                                           RandomState(SEED) permutation (held out from every training step)
-    """
+    """Load catalog items and review groups in file order.
+    tr_gold maps each training query to a catalog row. The seeded split reserves
+    the last N_VAL shuffled queries for evaluation and metadata calibration.
+    Supervised encoder training uses the remaining labeled queries. MLM also uses unlabeled test reviews."""
     catalog, train, test = _read_json("catalog.json"), _read_json("train_gold.json"), _read_json("test_queries.json")
     item_ids = [c["item_id"] for c in catalog]
     id2idx = {i: k for k, i in enumerate(item_ids)}
@@ -73,9 +70,9 @@ def load_data():
     )
 
 
-# ------------------------------------------------------------------ ranking helpers
+# ranking helpers
 def zrow(x):
-    """z-score every row (one query's scores over all candidates)."""
+    """Standardize scores independently for each query."""
     return (x - x.mean(1, keepdims=True)) / (x.std(1, keepdims=True) + 1e-9)
 
 
@@ -91,9 +88,9 @@ def recall(top, gold, k):
     return float((top[:, :k] == gold[:, None]).any(axis=1).mean())
 
 
-# ------------------------------------------------------------------ per-query validation results
+# per-query validation results
 def save_runs(work, **arrays):
-    """Merge arrays into <work>/val_runs.npz (per-query validation results, for paired comparisons between runs)."""
+    """Save validation arrays while retaining results from earlier stages."""
     path = Path(work) / "val_runs.npz"
     runs = dict(np.load(path)) if path.exists() else {}
     runs.update(arrays)
@@ -101,9 +98,9 @@ def save_runs(work, **arrays):
     np.savez(path, **runs)
 
 
-# ------------------------------------------------------------------ submission
+# submission
 def write_submission(path, qids, item_ids, topk):
-    """Write the Kaggle csv (query_id, item_id_1 .. item_id_10; best item first) and check its format."""
+    """Write ranked products and check query order, catalog membership and uniqueness."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     header = ["query_id"] + [f"item_id_{r}" for r in range(1, TOP_K + 1)]

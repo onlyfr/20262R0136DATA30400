@@ -1,7 +1,4 @@
-"""Okapi BM25 over the item texts, in two settings:
-    BASIC  k1 = 1.5, raw query term counts
-    TUNED  stop words removed, query term weight 1 + log tf, k1 = 2 (default)
-Both use b = 0.75 and the same document-side idf."""
+"""Score products with BM25 using raw or log-scaled query term frequencies."""
 import re
 
 import numpy as np
@@ -14,28 +11,26 @@ _TOKEN = re.compile(r"[a-z0-9]+")
 
 
 def tokenize(text, stop=True):
-    """Lower-case alphanumeric tokens, stop words removed when `stop`; nothing is stemmed."""
+    """Extract lowercase alphanumeric tokens and optionally remove English stop words."""
     tokens = _TOKEN.findall(text.lower())
     return [t for t in tokens if t not in ENGLISH_STOP_WORDS] if stop else tokens
 
 
 def query_text(reviews):
-    """A query is its (non-empty) reviews written one after another."""
+    """Join nonempty reviews into a single query."""
     return " ".join(r for r in reviews if r)
 
 
-BASIC = dict(k1=1.5, stop=False, log_tf=False, idf_pow=0.0)     # raw query tf, nothing removed
-TUNED = dict(k1=2.0, stop=True, log_tf=True, idf_pow=0.0)       # stop words + log query tf + k1 = 2
+BASIC = dict(k1=1.5, stop=False, log_tf=False, idf_pow=0.0)
+TUNED = dict(k1=2.0, stop=True, log_tf=True, idf_pow=0.0)
 PRESETS = {"basic": BASIC, "tuned": TUNED}
 
 
 class BM25:
-    """Document side (computed once):  idf(t) * tf(t,d)(k1+1) / (tf(t,d) + k1(1 - b + b |d|/avg|d|)),
-    idf(t) = log(1 + (N - df + .5) / (df + .5)).
-    Query side:  weight(t) = (1 + log tf_q(t)) * idf(t)^idf_pow    (log_tf=False: the raw count tf_q; idf_pow=0: no extra idf)
-    score(q, d) = sum over the query terms of  weight(t) * (document side)."""
+    """Precompute BM25 document weights in a sparse term-by-product matrix.
+    Query weights use raw counts or 1 + log(count), optionally scaled by an IDF power."""
 
-    def __init__(self, docs, k1=2.0, b=0.75, stop=True, log_tf=True, idf_pow=0.0):      # defaults = the TUNED setting
+    def __init__(self, docs, k1=2.0, b=0.75, stop=True, log_tf=True, idf_pow=0.0):
         self.log_tf, self.idf_pow = log_tf, idf_pow
         self.vec = CountVectorizer(analyzer=lambda text: tokenize(text, stop), dtype=np.float32)
         tf = self.vec.fit_transform(docs).tocsr()                       # docs x vocab term counts
@@ -49,7 +44,7 @@ class BM25:
         self.weights = sparse.csr_matrix((data, tf.indices, tf.indptr), shape=tf.shape).T.tocsr()   # vocab x docs
 
     def scores(self, texts, log_tf=None, idf_pow=None):
-        """Dense (len(texts), n_docs) score matrix (log_tf / idf_pow default to the values given at construction)."""
+        """Return one row of catalog scores per query."""
         log_tf = self.log_tf if log_tf is None else log_tf
         idf_pow = self.idf_pow if idf_pow is None else idf_pow
         q = self.vec.transform(texts).tocsr()
@@ -60,5 +55,5 @@ class BM25:
         return (q @ self.weights).toarray()
 
     def search(self, texts, k, chunk=500):
-        """Top-k item indices per text, best first (scored chunk by chunk to bound memory)."""
+        """Score queries in batches and return the top k product indices per query."""
         return np.vstack([topk_indices(self.scores(texts[s: s + chunk]), k) for s in range(0, len(texts), chunk)])

@@ -1,9 +1,6 @@
-"""Cross-encoder reranker and score fusion.
-
-Pair input: <s> reviews block </s> item </s>, at most 512 tokens; the head reads the first token.
-Reviews block (QUERY_LEN tokens): when the reviews do not fit, their sentences are chosen per candidate item by IDF-weighted
-word overlap (select, the default); otherwise each review keeps the start of its water-fill share.  train_ce saves the
-setting in <checkpoint>/ce_config.json and CEScorer reads it back."""
+"""Score review and product pairs with a cross-encoder.
+The first token represents the pair. Long review groups can be shortened
+using sentence overlap with each candidate product."""
 import json
 import math
 import re
@@ -19,12 +16,12 @@ from transformers import AutoModel, AutoTokenizer, get_linear_schedule_with_warm
 from src.common import SEED, log, zrow
 from src.dense import autocast, get_device, water_fill
 
-QUERY_LEN = 320                      # token budget of the reviews block: [CLS], the reviews and their [SEP]s
-DOC_LEN = 512 - QUERY_LEN - 1        # = 191: the rest of RoBERTa's 512, minus the item's closing </s>
+QUERY_LEN = 320  # Includes the classification token and review separators.
+DOC_LEN = 512 - QUERY_LEN - 1  # Reserve one final separator after the product.
 SENT_SPLIT, WORD = re.compile(r"(?<=[.!?])(?=\s)"), re.compile(r"[a-z0-9]+")        # sentence boundaries, words (sentence selection)
 
 
-# ------------------------------------------------------------------ input
+# input
 def tokenize_all(tok, texts, max_len, chunk=2000):
     ids = []
     for s in range(0, len(texts), chunk):
@@ -33,15 +30,14 @@ def tokenize_all(tok, texts, max_len, chunk=2000):
 
 
 def item_stats(docs):
-    """For sentence selection: the word set of every item, the IDF of every catalog word and the IDF of an unseen word."""
+    """Compute product word sets and inverse document frequencies across the catalog."""
     words = [set(WORD.findall(t.lower())) for t in docs]
     df = Counter(w for s in words for w in s)
     return words, {w: math.log(len(words) / c) for w, c in df.items()}, math.log(len(words))
 
 
 def review_blocks(tok, rev_lists, stats=None):
-    """Per query: (needs_selection, token lists of its reviews, their sentences or None).  Sentences are prepared
-    only when `stats` is given (select=True)."""
+    """Tokenize each review group once. Prepare sentences only for groups that need shortening."""
     flat = tokenize_all(tok, [r for revs in rev_lists for r in revs], QUERY_LEN)
     kept_q, pos = [], 0
     for revs in rev_lists:
@@ -75,8 +71,9 @@ def review_blocks(tok, rev_lists, stats=None):
 
 
 def reviews_for(block, item_words=None):
-    """Review token lists for one (query, item) pair.  A block that needs selection keeps the sentences with the
-    highest IDF-weighted overlap with the item per token (the last one cut to fit), in reading order."""
+    """Prefer sentences with high IDF-weighted product overlap per token.
+    Use any remaining space for part of the highest-ranked skipped sentence,
+    then restore reading order."""
     cut, toks, sents = block
     if not cut:
         return toks
@@ -99,8 +96,7 @@ def reviews_for(block, item_words=None):
 
 
 def pack_pairs(tok, pairs):
-    """[CLS] review_1 [SEP] ... review_n [SEP] item [SEP] per pair, reviews water-filled into QUERY_LEN; token types 0
-    (reviews) / 1 (item).  Returns padded int64 (input_ids, attention_mask, token_type_ids)."""
+    """Pack reviews and product text into a padded sequence with separators and segment IDs."""
     seqs, types = [], []
     for revs, doc in pairs:
         caps = water_fill([len(r) for r in revs], QUERY_LEN - 1 - len(revs))
@@ -127,21 +123,23 @@ def pack_pairs(tok, pairs):
 def logits(enc, head, batch, device):
     ids, mask, tt = (torch.as_tensor(x, device=device) for x in batch)
     with autocast(device):
-        kw = {"token_type_ids": tt} if enc.config.type_vocab_size > 1 else {}        # RoBERTa has a single token type
+        # RoBERTa uses a single token type.
+        kw = {"token_type_ids": tt} if enc.config.type_vocab_size > 1 else {}
         cls = enc(input_ids=ids, attention_mask=mask, **kw).last_hidden_state[:, 0]
     return head(cls.float()).squeeze(-1)
 
 
-# ------------------------------------------------------------------ training
-def mine_negatives(dense, d, pool=30):
-    """For every fit query: the `pool` items the bi-encoder ranks highest after the gold item (hard negatives)."""
+# training
+def mine_negatives(dense, d, pool=45):
+    """Exclude the correct product and retain the highest-scoring dense candidates as negatives."""
     fit = d["fit"]
+    log(f"CE mining: {pool} dense negatives per query for {len(fit)} fit queries")
     top = dense.search([d["tr_rev"][i] for i in fit], pool + 1)
     return np.array([[x for x in row if x != g][:pool] for row, g in zip(top, d["tr_gold"][fit])], dtype=np.int64)
 
 
 def ce_select(ckpt):
-    """Whether the cross-encoder in `ckpt` was trained with sentence selection (stored by train_ce)."""
+    """Read the sentence selection setting saved with the cross-encoder."""
     path = Path(ckpt) / "ce_config.json"
     if not path.exists():
         raise SystemExit(f"{path} not found.  It is written by train_ce; for a checkpoint trained without it, create the file by hand "
@@ -149,13 +147,15 @@ def ce_select(ckpt):
     return bool(json.loads(path.read_text())["select"])
 
 
-def train_ce(d, init, out, negs, epochs=2, lr=1e-5, queries_per_step=8, group=4, grad_ckpt=True, select=True):
-    """Cross-encoder (encoder from `init` + linear head on the first token): listwise softmax over the gold item and
-    group-1 hard negatives drawn from negs[query]."""
+def train_ce(d, init, out, negs, epochs=2, lr=1e-5, queries_per_step=5, group=6, grad_ckpt=True, select=True):
+    """Train with a listwise loss over one correct product and sampled hard negatives.
+    Each query draws group - 1 distinct negatives from its pool per epoch."""
     out = Path(out)
     if (out / "head.pt").exists():
-        log(f"{out} already exists, skipping CE training (delete it to retrain)")
+        log(f"Reusing cross-encoder checkpoint at {out}. Skipping cross-encoder training.")
         return
+    if group < 2 or any(len(row) < group - 1 for row in negs):
+        raise ValueError("CE needs at least group - 1 negatives per query and group >= 2")
     device = get_device()
     tok = AutoTokenizer.from_pretrained(str(init))
     enc = AutoModel.from_pretrained(str(init)).to(device)
@@ -209,12 +209,12 @@ def train_ce(d, init, out, negs, epochs=2, lr=1e-5, queries_per_step=8, group=4,
     log(f"saved cross-encoder: {out} ({time.time() - t0:.0f}s)")
 
 
-# ------------------------------------------------------------------ inference and fusion
+# inference and fusion
 class CEScorer:
-    """Scores (query, candidate item) pairs with a trained cross-encoder."""
+    """Score each review group against its shortlisted products."""
 
     def __init__(self, ckpt, docs):
-        self.select = ce_select(ckpt)                    # the setting the cross-encoder was trained with
+        self.select = ce_select(ckpt)
         self.stats = item_stats(docs) if self.select else None
         self.device = get_device()
         self.tok = AutoTokenizer.from_pretrained(str(ckpt))
@@ -225,7 +225,7 @@ class CEScorer:
 
     @torch.no_grad()
     def score(self, cands, rev_lists, queries_per_batch=8, pair_batch=200):
-        """cands: (n_queries, K) item indices.  Returns the (n_queries, K) cross-encoder scores."""
+        """Return scores in the original query and candidate order."""
         blocks = review_blocks(self.tok, rev_lists, self.stats)
         out = np.empty(cands.shape, dtype=np.float32)
         for s in range(0, len(rev_lists), queries_per_batch):
@@ -238,7 +238,7 @@ class CEScorer:
 
 
 def fuse(ce_scores, first_stage_scores, lam):
-    """lam * z(CE) + (1 - lam) * z(first-stage score), z-scored per query inside its candidate list."""
+    """Standardize scores within the shortlist and assign weight lam to the cross-encoder."""
     return lam * zrow(ce_scores) + (1 - lam) * zrow(first_stage_scores)
 
 

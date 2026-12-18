@@ -1,6 +1,6 @@
 #!/bin/bash
-# Test predictions with the released weights (outputs/ckpt_dense, outputs/ckpt_ce) -> outputs/submission.csv.
-# Needs the dataset in ./dataset and the packages of requirements.txt.  Training from scratch: see README.
+# Read the dense, cross-encoder and metadata checkpoints from outputs/.
+# Write the ten highest-ranked products per query to outputs/submission.csv.
 set -e
 cd "$(dirname "$0")"
 python main.py predict
