@@ -4,3 +4,7 @@ outputs*/
 __pycache__/
 *.pyc
 test/
+/training/
+/*_final.csv
+/submission.csv
+/outputs.zip
