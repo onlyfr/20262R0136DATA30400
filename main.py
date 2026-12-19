@@ -153,8 +153,7 @@ def stage_ce(args):
 
 
 def cached_ce_scores(work, ckpt, docs, cands, rev_lists):
-    """Reuse cached scores for matching model weights, review text and sentence selection settings.
-    Rescore a query when its candidate IDs or their order change."""
+    """Match cached products within each query, assuming the same ordered catalog."""
     import hashlib
     import json
     from src.dense import md5_file
@@ -163,15 +162,30 @@ def cached_ce_scores(work, ckpt, docs, cands, rev_lists):
     key = hashlib.md5(json.dumps([md5_file(ckpt / "model.safetensors"), md5_file(ckpt / "head.pt"),
                                   hashlib.md5(json.dumps(rev_lists).encode()).hexdigest()] + (["select"] if select else [])).encode()).hexdigest()
     path = work / "ce_scores_test.npz"
-    scores, todo = np.zeros(cands.shape, dtype=np.float32), np.arange(len(cands))
+    scores = np.full(cands.shape, np.nan, dtype=np.float32)
     if path.exists():
-        z = np.load(path)
-        if str(z["key"]) == key and z["cands"].shape == cands.shape:
-            same = (z["cands"] == cands).all(1)
-            scores[same], todo = z["scores"][same], np.flatnonzero(~same)
-            log(f"cross-encoder scores from {path}: {same.sum()} queries reused, {len(todo)} to score")
-    if len(todo):
-        scores[todo] = CEScorer(ckpt, docs).score(cands[todo], [rev_lists[i] for i in todo])
+        with np.load(path) as z:
+            if str(z["key"]) == key:
+                old, values = z["cands"], z["scores"]
+                if old.shape == values.shape and len(old) == len(cands):
+                    for start in range(0, len(cands), 512):
+                        sl = slice(start, start + 512)
+                        i, j, k = np.where(cands[sl, :, None] == old[sl, None, :])
+                        scores[start + i, j] = values[start + i, k]
+    missing = ~np.isfinite(scores)
+    counts = missing.sum(axis=1)
+    log(f"CE pairs: {scores.size - missing.sum()} reused, {missing.sum()} to score")
+    if missing.any():
+        scorer = CEScorer(ckpt, docs)
+        # Group equal miss counts so that the scorer receives rectangular batches.
+        for n in np.unique(counts[counts > 0]):
+            rows = np.flatnonzero(counts == n)
+            cols = np.nonzero(missing[rows])[1].reshape(len(rows), n)
+            ix = (rows[:, None], cols)
+            scores[ix] = scorer.score(cands[ix], [rev_lists[i] for i in rows],
+                                      queries_per_batch=max(8, 200 // n))
+        if not np.isfinite(scores).all():
+            raise ValueError("Invalid CE scores")
         path.parent.mkdir(parents=True, exist_ok=True)
         np.savez(path, key=key, cands=cands, scores=scores)
     return scores

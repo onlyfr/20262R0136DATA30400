@@ -49,7 +49,7 @@ bash run_all.sh
 
 The script runs `python main.py predict`, which also works directly in PowerShell. It writes `outputs/submission.csv` and checks the query order, catalog membership and uniqueness of the ten product IDs in each of the 19,858 rows.
 
-**Faster inference.** Leave the two optional cache files in place. The program still encodes the test queries and runs BM25 and metadata selection. It reuses cross-encoder scores when the weights, scoring head, test review text, sentence selection setting and ordered candidate IDs match. It recomputes missing scores and saves them for subsequent runs.
+**Faster inference.** Leave the two optional cache files in place. The program still encodes the test queries and runs BM25 and metadata selection. If the cross-encoder weights, scoring head, ordered test reviews and sentence selection setting match, it reuses scores for each matching query–product pair regardless of candidate order. It scores only missing pairs and saves the updated shortlist scores. Use the supplied caches only with the original catalog in its original order.
 
 **Full inference without caches.** In a fresh checkout, extract the three checkpoint directories without `ckpt_dense/doc_emb_7aece44c7c33.npy` and `ce_scores_test.npz`. Run the same command, `bash run_all.sh`. It rebuilds product embeddings and scores all selected candidates. On the reference GPU, prediction took about 83 minutes with product embeddings already available and no cached cross-encoder scores. Allow extra time to rebuild the embeddings.
 
