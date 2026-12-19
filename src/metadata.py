@@ -28,7 +28,7 @@ def features(rows, reviews):
 
 
 class Encoder(nn.Module):
-    """Apply four-head self-attention within each review set, then pool by mean and maximum."""
+    """Apply one residual GCN layer to a complete review graph with self-loops."""
     def __init__(self):
         super().__init__()
         # Initialize the length column at zero without changing the other random draws.
@@ -38,19 +38,17 @@ class Encoder(nn.Module):
             first.weight[:, :-1].uniform_(-0.5, 0.5)
             first.weight[:, -1].zero_()
             first.bias.uniform_(-0.5, 0.5)
-        self.phi = nn.Sequential(first, nn.SiLU(), nn.Linear(32, 32), nn.SiLU())
-        self.rho = nn.Sequential(nn.Linear(64, 32), nn.SiLU(), nn.Linear(32, 32))
+        self.phi = nn.Sequential(first, nn.ReLU(), nn.Linear(32, 32), nn.ReLU())
+        self.rho = nn.Sequential(nn.Linear(64, 32), nn.ReLU(), nn.Linear(32, 32))
 
-        # Keep the random sequence for training splits independent of attention initialization.
+        # Keep the random sequence for training splits independent of graph layer initialization.
         with torch.random.fork_rng(devices=[]):
-            self.sa = nn.MultiheadAttention(32, 4, dropout=0.0, batch_first=True)
-            self.norm = nn.LayerNorm(32)
+            self.proj = nn.Linear(32, 32, bias=False)
 
     def forward(self, x):
         h = self.phi(x)
-        # Each review attends to its own set without positional encodings.
-        message, _ = self.sa(h, h, h, need_weights=False)
-        h = self.norm(h + message)
+        # Every node has degree m, so normalized aggregation is the mean over all m reviews.
+        h = h + self.proj(h).mean(dim=1, keepdim=True)
         pooled = torch.cat([h.mean(1), h.amax(1)], dim=1)
         return F.normalize(self.rho(pooled), dim=-1)
 
@@ -58,8 +56,8 @@ class Encoder(nn.Module):
 def load_encoder(path):
     """Load a compatible metadata encoder without modifying existing checkpoints."""
     state = torch.load(path, map_location="cpu", weights_only=True)
-    if "sa.in_proj_weight" not in state:
-        raise ValueError(f"{path} lacks self-attention weights. Use a matching checkpoint or train in a fresh directory.")
+    if "proj.weight" not in state:
+        raise ValueError(f"{path} lacks GCN weights. Use a matching checkpoint or train in a fresh directory.")
     net = Encoder()
     net.load_state_dict(state)
     return net.eval()
@@ -154,6 +152,8 @@ def similarity(q, p, idx):
 def load_config(ckpt):
     """Reject calibration weights fitted on a different score or candidate pool."""
     config = json.loads((ckpt / "config.json").read_text(encoding="utf8"))
+    if config.get("encoder") != "gcn1_relu":
+        raise ValueError(f"Expected a one-layer GCN metadata checkpoint at {ckpt}")
     if config.get("calibration") != "hybrid" or config.get("pool_size") != POOL_SIZE:
         raise ValueError(f"Expected hybrid top-{POOL_SIZE} calibration. Move {ckpt} aside and run the meta stage.")
     if len(config["mean"]) != 5 or len(config["std"]) != 5:
@@ -193,7 +193,7 @@ def train_metadata(d, ckpt, cands, hybrid, *, encoder_path=None):
                 weights.append(fit(scores, np.dstack((idx >= 0, sim)), y))
         ckpt.mkdir(parents=True, exist_ok=True)
         torch.save(net.state_dict(), ckpt / "encoder.pt")
-        config = dict(mean=mu.tolist(), std=sd.tolist(), weights=np.mean(weights, 0).tolist(),
+        config = dict(encoder="gcn1_relu", mean=mu.tolist(), std=sd.tolist(), weights=np.mean(weights, 0).tolist(),
                       calibration="hybrid", pool_size=POOL_SIZE, calibration_optimizer="Adam")
         (ckpt / "config.json").write_text(json.dumps(config, indent=2), encoding="utf8")
         log("metadata calibration", config["weights"])
