@@ -1,4 +1,4 @@
-"""Baseline 2: pretrained bert-base-uncased bi-encoder, no training."""
+"""Baseline 2: pretrained RoBERTa-large bi-encoder, no training."""
 import sys
 from pathlib import Path
 
@@ -9,9 +9,7 @@ from transformers import AutoModel, AutoTokenizer
 
 from main import seed_everything
 from src.common import load_data, log, recall, write_submission
-from src.dense import DenseRetriever
-
-BACKBONE = "bert-base-uncased"
+from src.dense import BASE as BACKBONE, DenseRetriever
 
 
 def evaluate(ckpt, d, name, out_dir, limit=None):
@@ -31,9 +29,8 @@ def run(limit=None, out_dir=HERE.parent / "outputs_baseline" / "dense_retrieval"
     seed_everything()
     d = load_data()
     ckpt = Path(out_dir) / "ckpt"
-    if not (ckpt / "model.safetensors").exists():
-        AutoTokenizer.from_pretrained(BACKBONE).save_pretrained(ckpt)
-        AutoModel.from_pretrained(BACKBONE).save_pretrained(ckpt)
+    AutoTokenizer.from_pretrained(BACKBONE).save_pretrained(ckpt)
+    AutoModel.from_pretrained(BACKBONE).save_pretrained(ckpt)
     evaluate(ckpt, d, f"dense retrieval ({BACKBONE}, no training)", out_dir, limit)
 
 

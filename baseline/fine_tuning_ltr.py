@@ -1,4 +1,4 @@
-"""Baseline 3: bert-base-uncased bi-encoder fine-tuned with a listwise ranking loss."""
+"""Baseline 3: RoBERTa-large bi-encoder fine-tuned with a listwise ranking loss."""
 import sys
 from pathlib import Path
 
@@ -16,14 +16,11 @@ from main import seed_everything
 from src.common import SEED, load_data, log
 from src.dense import embed_docs, embed_queries, get_device
 
-EPOCHS, BATCH, LR, TEMP = 2, 32, 2e-5, 0.05
+EPOCHS, BATCH, LR, TEMP = 2, 32, 1e-5, 0.05
 
 
 def train(d, out):
     out = Path(out)
-    if (out / "model.safetensors").exists():
-        log(f"{out} already exists, skipping training (delete it to retrain)")
-        return
     device = get_device()
     tok = AutoTokenizer.from_pretrained(BACKBONE)
     model = AutoModel.from_pretrained(BACKBONE).to(device)
@@ -63,7 +60,7 @@ def run(out_dir=HERE.parent / "outputs_baseline" / "fine_tuning_ltr"):
     d = load_data()
     ckpt = Path(out_dir) / "ckpt"
     train(d, ckpt)
-    evaluate(ckpt, d, "fine-tuning with learning-to-rank", out_dir)
+    evaluate(ckpt, d, f"fine-tuning with learning-to-rank ({BACKBONE})", out_dir)
 
 
 if __name__ == "__main__":
