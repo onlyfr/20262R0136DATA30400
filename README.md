@@ -66,6 +66,7 @@ The MD5 values below identify the files from the final local run. Paths are rela
 | `ckpt_meta/config.json` | `03be55ecd1b85d2b5a2d79e993f16640` |
 | `ckpt_dense/doc_emb_7aece44c7c33.npy` | `2a330309180d82c89d1cdc81b7258aec` |
 | `ce_scores_test.npz` | `705fefc7fe67e5da266b60b0c19e105d` |
+| `submission.csv` | `398c834ef13731e65cefaf93caaa863d` |
 
 ## Ranking method
 
