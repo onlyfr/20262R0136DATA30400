@@ -13,7 +13,7 @@ python -c "import torch; print(torch.__version__, torch.cuda.is_available())"
 
 1. Extract the three JSON files from the course dataset linked on page 1 of the project description into `dataset/`. Keep the original file order and contents.
 2. **Final checkpoints.** Download `outputs.zip` from [Google Drive](https://drive.google.com/drive/folders/1jNDfuXGfNkmVlb2LbaTmBKhwhczoDPZg?usp=sharing). Extract the archive into the repository root, alongside `main.py`. It already contains the `outputs/` folder and both optional caches.
-3. Check that the directories match the layout below. Keep all tokenizer files, model configurations and the cross-encoder head. Only training requires the MLM checkpoint. See [Reference files](#reference-files) for MD5 checksums.
+3. Check that the directories match the layout below. Keep all tokenizer files, model configurations and the cross-encoder head. See [Reference files](#reference-files) for MD5 checksums.
 
 ```text
 dataset/
@@ -77,7 +77,7 @@ The MD5 values below identify the files from the final local run. Paths are rela
 
 ## Model training
 
-Use an empty working directory to keep the released weights separate. Existing checkpoints can cause stages to skip training. The first run downloads [FacebookAI/roberta-large](https://huggingface.co/FacebookAI/roberta-large).
+Use a separate output directory to preserve the released checkpoints. Existing checkpoints can cause stages to skip training. The first run downloads [FacebookAI/roberta-large](https://huggingface.co/FacebookAI/roberta-large).
 
 ```bash
 python main.py all --work outputs_train
@@ -92,7 +92,7 @@ The stages run in the order `mlm`, `dense`, `ce` (including metadata training), 
 
 ## Baselines
 
-Run each comparison independently from the repository root. The scripts write `val.txt` and `submission.csv` under `outputs_baseline/<script_name>/`. Back up previous results before rerunning. The two neural baselines load RoBERTa-large afresh.
+Run each comparison independently from the repository root. The scripts write `val.txt` and `submission.csv` under `outputs_baseline/<script_name>/`.
 
 | Method | Command |
 |---|---|
