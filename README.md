@@ -13,7 +13,7 @@ python -c "import torch; print(torch.__version__, torch.cuda.is_available())"
 
 1. Extract the three JSON files from the course dataset linked on page 1 of the project description into `dataset/`. Keep the original file order and contents.
 2. **Final checkpoints.** Download `outputs.zip` from [Google Drive](https://drive.google.com/drive/folders/1jNDfuXGfNkmVlb2LbaTmBKhwhczoDPZg?usp=sharing). Extract the archive into the repository root, alongside `main.py`. It already contains the `outputs/` folder and both optional caches.
-3. Check that `outputs/ckpt_meta/config.json` exists and that the directories match the layout below. Keep all tokenizer files, model configurations and the cross-encoder head. The MLM checkpoint is only needed for training. Both caches are optional. See [Reference files](#reference-files) for MD5 checksums.
+3. Check that the directories match the layout below. Keep all tokenizer files, model configurations and the cross-encoder head. Only training requires the MLM checkpoint. See [Reference files](#reference-files) for MD5 checksums.
 
 ```text
 dataset/
@@ -49,9 +49,9 @@ bash run_all.sh
 
 The script runs `python main.py predict`, which also works directly in PowerShell. It writes `outputs/submission.csv` and checks the query order, catalog membership and uniqueness of the ten product IDs in each of the 19,858 rows.
 
-**Faster inference.** Leave the two optional cache files in place. The program still encodes the test queries and runs BM25 and metadata selection. If the cross-encoder weights, scoring head, ordered test reviews and sentence selection setting match, it reuses scores for each matching query–product pair regardless of candidate order. It scores only missing pairs and saves the updated shortlist scores. Use the supplied caches only with the original catalog in its original order.
+**Cached inference.** The two caches store product embeddings and cross-encoder scores. When the encoder weights, scoring head, ordered test reviews and sentence selection setting match, the cross-encoder scores only missing query–product pairs, regardless of candidate order. Use the supplied caches only with the original catalog in its original order.
 
-**Full inference without caches.** In a fresh checkout, extract the three checkpoint directories without `ckpt_dense/doc_emb_7aece44c7c33.npy` and `ce_scores_test.npz`. Run the same command, `bash run_all.sh`. It rebuilds product embeddings and scores all selected candidates. On the reference GPU, prediction took about 83 minutes with product embeddings already available and no cached cross-encoder scores. Allow extra time to rebuild the embeddings.
+**Inference without caches.** Omit both files marked optional above and run `bash run_all.sh`. The program rebuilds the product embeddings, scores all shortlisted pairs and saves both caches.
 
 ### Reference files
 
@@ -75,7 +75,7 @@ The MD5 values below identify the files from the final local run. Paths are rela
 3. **Shortlist.** For candidates with labeled reviews, average the cosine similarities over all ten three-review query subsets paired with all ten two-review labeled subsets. The adjustment is `delta = -5.142316 + 7.056579 × mean_cosine` (rounded). Other products receive zero adjustment. Keep the best 45 by `z_100(H) + delta`.
 4. **Reranking.** The cross-encoder scores the 45 selected products. Standardize the cross-encoder and original hybrid scores within this shortlist and return the top ten by `0.7 z_45(CE) + 0.3 z_45(H) + delta`.
 
-## Training from scratch
+## Model training
 
 Use an empty working directory to keep the released weights separate. Existing checkpoints can cause stages to skip training. The first run downloads [FacebookAI/roberta-large](https://huggingface.co/FacebookAI/roberta-large).
 
@@ -99,5 +99,3 @@ Run each comparison independently from the repository root. The scripts write `v
 | BM25 | `python baseline/bm25.py` |
 | Pretrained dense retrieval without task training | `python baseline/dense_retrieval.py` |
 | Dense retrieval fine-tuned with listwise learning to rank | `python baseline/fine_tuning_ltr.py` |
-
-The validation scores are local measurements. Kaggle evaluates each prediction file separately.

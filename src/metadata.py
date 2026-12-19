@@ -99,7 +99,7 @@ def train(data, seed):
 def fit(x, f, y, prior=0.4):
     """Fit listwise score weights with an L2 penalty. The prior determines the weight
     of examples where the correct product has a review profile."""
-    # A listwise target exists only if the shortlist contains the gold product.
+    # Calibration requires the correct product in the hybrid candidate pool.
     ok = y.any(1)
     if not ok.any() or not 0 <= prior <= 1 or not (y[ok].sum(1) == 1).all():
         raise ValueError("Calibration requires a valid prior and single-gold shortlists")
